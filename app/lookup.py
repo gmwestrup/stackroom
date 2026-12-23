@@ -24,10 +24,13 @@ from library_db import author_key
 from names import clean_title, normalize_author
 from store import fmt_index, split_authors, language
 
-APP = "Stackroom/1.0"
+APP = "Stackroom/1.3"
 GAP = {"openlibrary.org": 1.05, "www.googleapis.com": 0.25, "api.audible.com": 0.5, "api.audnex.us": 0.35,
-       "api.hardcover.app": 1.05, "comicvine.gamespot.com": 1.1}
-SOURCES = ("Hardcover", "Open Library", "Google Books", "Audible")
+       "api.hardcover.app": 1.05, "comicvine.gamespot.com": 1.1,
+       "itunes.apple.com": 3.1, "librivox.org": 1.0, "api.audiobookcovers.com": 1.0}
+SOURCES = ("Hardcover", "Open Library", "Google Books", "Audible", "Apple Books", "LibriVox")
+REGIONS = {"us": "com", "uk": "co.uk", "ca": "ca", "au": "com.au", "de": "de", "fr": "fr", "it": "it", "es": "es", "in": "in", "jp": "co.jp"}
+APPLE = {"uk": "gb"}
 
 
 class SourceDown(Exception):
@@ -143,16 +146,22 @@ def google(title, author, isbn, keys):
 
 
 def audible(title, author, isbn, keys, asin="", duration=0):
-    base = "https://api.audible.com/1.0/catalog/products"
+    base = f"https://api.audible.{REGIONS.get(keys.get('region'), 'com')}/1.0/catalog/products"
     g = {"response_groups": enrich.AUDIBLE_GROUPS, "image_sizes": "2400,1024,500"}
     if asin:
         d = net.get(f"{base}/{urllib.parse.quote(asin)}?" + urllib.parse.urlencode(g))
         prods = [d["product"]] if (d.get("product") or {}).get("title") else []
+        if not prods:                                       # sold in another country, or no longer sold
+            return audnexus_book(asin, keys.get("region") or "us")
     else:
         p = {**g, "title": title, "num_results": 10, "products_sort_by": "Relevance"}
         if author:
             p["author"] = author
         prods = net.get(base + "?" + urllib.parse.urlencode(p)).get("products", [])
+    return audible_rows(prods)
+
+
+def audible_rows(prods):
     out = []
     for x in prods:
         if not x.get("title"):
@@ -165,6 +174,97 @@ def audible(title, author, isbn, keys, asin="", duration=0):
                     "edition_year": r["year"], "publisher": r["publisher"], "language": r["language"],
                     "description": plain(x.get("publisher_summary") or r["description"]),
                     "tags": [t.strip() for t in r["genres"].split(",") if t.strip()], "cover": r["cover_url"]})
+    return out
+
+
+def audible_words(q, keys):
+    """One box with title and author in it."""
+    base = f"https://api.audible.{REGIONS.get(keys.get('region'), 'com')}/1.0/catalog/products?"
+    d = net.get(base + urllib.parse.urlencode({"response_groups": enrich.AUDIBLE_GROUPS, "image_sizes": "1024,500", "keywords": q,
+                                               "num_results": 15, "products_sort_by": "Relevance"}))
+    return audible_rows(d.get("products", []))
+
+
+def audnexus_book(asin, first="us"):
+    for reg in dict.fromkeys((first, "us", "uk", "ca", "au", "de")):
+        x = net.get(f"https://api.audnex.us/books/{urllib.parse.quote(asin)}?region={reg}")
+        if x.get("title"):
+            s = x.get("seriesPrimary") or {}
+            no = re.search(r"\d+(?:\.\d+)?", str(s.get("position") or ""))
+            return [{"title": x["title"], "subtitle": x.get("subtitle") or "", "asin": x.get("asin") or asin,
+                     "runtime": (x.get("runtimeLengthMin") or 0) * 60, "authors": [a.get("name", "") for a in x.get("authors") or []],
+                     "narrator": ", ".join(a.get("name", "") for a in x.get("narrators") or []), "series": s.get("name") or "",
+                     "index": no.group(0) if no else "", "edition_year": (x.get("releaseDate") or "")[:4], "publisher": x.get("publisherName") or "",
+                     "language": x.get("language") or "", "description": plain(x.get("summary") or x.get("description")),
+                     "tags": [t.get("name", "") for t in x.get("genres") or [] if t.get("type") == "genre"], "cover": x.get("image") or ""}]
+    return []
+
+
+def chapters(asin, region="us"):
+    """Chapter names and times from Audible, by way of Audnexus."""
+    for reg in dict.fromkeys((region or "us", "us", "uk")):
+        d = net.get(f"https://api.audnex.us/books/{urllib.parse.quote(asin)}/chapters?region={reg}")
+        if d.get("chapters"):
+            return {"length": (d.get("runtimeLengthMs") or 0) / 1000, "sure": bool(d.get("isAccurate")),
+                    "intro": (d.get("brandIntroDurationMs") or 0) / 1000,
+                    "chapters": [{"t": c.get("title") or f"Chapter {i}", "s": (c.get("startOffsetMs") or 0) / 1000}
+                                 for i, c in enumerate(d["chapters"], 1)]}
+    return None
+
+
+def apple(title, author, isbn, keys):
+    """Apple Books: a second opinion on audiobooks, with large covers."""
+    reg = keys.get("region") or "us"
+    p = {"term": f"{title} {author}".strip(), "media": "audiobook", "entity": "audiobook", "limit": 10, "country": APPLE.get(reg, reg)}
+    d = net.get("https://itunes.apple.com/search?" + urllib.parse.urlencode(p))
+    out = []
+    for x in d.get("results", []):
+        t = x.get("collectionName") or x.get("trackName") or ""
+        if not t:
+            continue
+        t = re.sub(r"\s*[(\[](?:un)?abridged[^)\]]*[)\]]", "", t, flags=re.I)
+        ser = re.search(r"\s*[(\[:]\s*([^()\[\]:]+?),?\s+(?:book|volume|vol\.?)\s+(\d+(?:\.\d+)?)\s*[)\]]?\s*$", t, re.I)
+        parts, who = re.split(r"\s*(?:,|&)\s*", x.get("artistName") or ""), []
+        for a in parts:                                         # "Rick Hanson, PhD" is one person
+            if a and " " not in a and who:
+                continue
+            if a:
+                who.append(a)
+        out.append({"title": t[:ser.start()].strip() if ser else t, "subtitle": "", "authors": who[:4],
+                    "series": ser.group(1).strip() if ser else "", "index": ser.group(2) if ser else "",
+                    "edition_year": (x.get("releaseDate") or "")[:4], "description": plain(x.get("description")),
+                    "tags": [x["primaryGenreName"]] if x.get("primaryGenreName") not in (None, "Audiobooks") else [],
+                    "cover": re.sub(r"/\d+x\d+bb(?=\.\w+$)", "/1400x1400bb", x.get("artworkUrl100") or x.get("artworkUrl60") or "")})
+    return out
+
+
+def librivox(title, author, isbn, keys):
+    """Free recordings of old books, read by volunteers: no shop knows these."""
+    t = re.sub(r"(?i)^(?:the|an?)\s+", "", title)
+    d = net.get("https://librivox.org/api/feed/audiobooks/?" + urllib.parse.urlencode(
+        {"title": "^" + t, "format": "json", "extended": 1, "coverart": 1, "limit": 8}))
+    out = []
+    for x in d.get("books") or [] if isinstance(d.get("books"), list) else []:
+        read = []
+        for s in x.get("sections") or []:
+            read += [r.get("display_name", "") for r in s.get("readers") or []]
+        names = list(dict.fromkeys(r for r in read if r))
+        out.append({"title": x.get("title", ""), "subtitle": "", "authors": [f"{a.get('first_name', '')} {a.get('last_name', '')}".strip() for a in x.get("authors") or []],
+                    "narrator": ", ".join(names) if len(names) <= 4 else "LibriVox Volunteers", "runtime": x.get("totaltimesecs") or 0,
+                    "year": str(x.get("copyright_year") or "") if str(x.get("copyright_year") or "0") != "0" else "", "publisher": "LibriVox",
+                    "language": x.get("language") or "", "description": plain(x.get("description")),
+                    "tags": [g.get("name", "") for g in x.get("genres") or []], "cover": x.get("coverart_jpg") or ""})
+    return out
+
+
+def audiobook_covers(title, author):
+    d = net.get("https://api.audiobookcovers.com/cover/bytext/?" + urllib.parse.urlencode({"q": f"{title} {author}".strip()}))
+    out = []
+    for x in d[:8] if isinstance(d, list) else []:
+        v = x.get("versions") or {}
+        u = ((v.get("jpeg") or v.get("webp") or v.get("png") or {}).get("original")) or ""
+        if u:
+            out.append({"url": u, "source": "AudiobookCovers"})
     return out
 
 
@@ -282,6 +382,9 @@ def judge(r, b, isbn, asin):
         s += 6 if d < 0.03 else 0 if d < 0.08 else -15
         if d < 0.03 and t > 0.8:
             hit = True
+    if b.get("narrator") and r.get("narrator") and not r["narrator_swap"]:       # which recording is it?
+        mine = {author_key(n) for n in re.split(r"\s*[,&;]\s*", b["narrator"]) if n}
+        s += 3 if mine & {author_key(n) for n in re.split(r"\s*[,&;]\s*", r["narrator"])} else -4
     if b["series_index"] and r.get("index") and r.get("series") and ratio(r["series"], b["series"]) > 0.8 \
             and fmt_index(r["index"]) != fmt_index(b["series_index"]):
         s -= 15
@@ -400,16 +503,16 @@ def combine(b, recs, isbn, known_series):
         put("publisher", ed["publisher"], ed["source"])
     if isbn and any(r["hit"] for r in rs):
         put("isbn", to13(isbn), "The book itself")
-    if b["kind"] == "audio" and "Audible" in best and best["Audible"]["score"] >= 90:
-        r = best["Audible"]
-        put("asin", r.get("asin"), "Audible")
-        put("narrator", r.get("narrator"), "Audible")
-        put("publisher", r.get("publisher"), "Audible")
-    order = ("Audible", "Hardcover", "Google Books") if b["kind"] == "audio" else ("Hardcover", "Google Books", "Audible")
+    sound = next((best[s] for s in ("Audible", "LibriVox") if s in best and best[s]["score"] >= 90
+                  and (s != "LibriVox" or best[s]["hit"])), None)            # a volunteer's name only when the length matches, too
+    if b["kind"] == "audio" and sound:
+        for k in ("asin", "narrator", "publisher"):
+            put(k, sound.get(k), sound["source"])
+    order = ("Audible", "Apple Books", "Hardcover", "LibriVox", "Google Books") if b["kind"] == "audio" else ("Hardcover", "Google Books", "Audible")
     d = [(best[s]["description"], s) for s in order if s in best and len(best[s].get("description") or "") > 60]
     if d:
         put("description", *d[0])
-    g = next(((best[s]["tags"], s) for s in ("Hardcover", "Google Books", "Audible") if s in best and best[s].get("tags")), None)
+    g = next(((best[s]["tags"], s) for s in ("Hardcover", "Google Books", "Audible", "Apple Books", "LibriVox") if s in best and best[s].get("tags")), None)
     if g:
         put("tags", ", ".join(dict.fromkeys(t for t in g[0][:5] if len(t) < 40)), g[1])
     lg = next(((language(r["language"]), r["source"]) for r in rs if r.get("language")), None)
@@ -418,9 +521,9 @@ def combine(b, recs, isbn, known_series):
     return f, src, level
 
 
-def find(store, b, keys, force=False, isbn_scan=True, runner=None):
+def find(store, b, keys, force=False, isbn_scan=True, runner=None, wide=False):
     """Everything the web knows about one book."""
-    b = {k: (b[k] if b[k] is not None else "") for k in ("id", "kind", "title", "author", "series", "series_index", "isbn", "asin", "duration")}
+    b = {k: (b[k] if b[k] is not None else "") for k in ("id", "kind", "title", "author", "series", "series_index", "isbn", "asin", "duration", "narrator")}
     isbn = enrich.valid_isbn(b["isbn"])
     paths = [f["path"] for f in store.files(b["id"])] if b["id"] else []
     from_text = False
@@ -444,12 +547,12 @@ def find(store, b, keys, force=False, isbn_scan=True, runner=None):
     if keys.get("hardcover"):
         calls.append(("Hardcover", hardcover, {}))
     calls.append(("Open Library", openlibrary, {}))
-    if keys.get("google") or not keys:
+    if keys.get("google") or not (set(keys) - {"region", "off"}):
         calls.append(("Google Books", google, {}))
     calls.append(("Audible", audible, {"asin": asin}))        # for ebooks too: it knows series numbers
 
     def ask(name, fn, kw, t, a, i):
-        key = "sr2:" + hashlib.sha1(json.dumps([name, t.lower(), a.lower(), i, kw]).encode()).hexdigest()
+        key = "sr2:" + hashlib.sha1(json.dumps([name, t.lower(), a.lower(), i, kw] + ([keys["region"]] if keys.get("region", "us") != "us" and name in ("Audible", "Apple Books") else [])).encode()).hexdigest()
         r = None if force else store.decisions.cache_get(key, 90)
         if r is None:
             r = fn(t, a, i, keys, **kw)
@@ -491,14 +594,24 @@ def find(store, b, keys, force=False, isbn_scan=True, runner=None):
         return recs
     recs, down = [], {}
     ex = runner or cf.ThreadPoolExecutor(5)
-    futs = {ex.submit(one, c): c[0] for c in calls}
-    for fu in cf.as_completed(futs):
-        try:
-            recs += fu.result()
-        except SourceDown as e:
-            down[futs[fu]] = str(e)
-        except Exception as e:
-            down[futs[fu]] = f"sent something unexpected ({type(e).__name__})"
+    calls = [c for c in calls if c[0] not in keys.get("off", ())]
+    more = [c for c in (("Apple Books", apple, {}), ("LibriVox", librivox, {})) if b["kind"] == "audio" and c[0] not in keys.get("off", ())]
+
+    def go(cs):
+        futs = {ex.submit(one, c): c[0] for c in cs}
+        for fu in cf.as_completed(futs):
+            try:
+                recs.extend(fu.result())
+            except SourceDown as e:
+                down[futs[fu]] = str(e)
+            except Exception as e:
+                down[futs[fu]] = f"sent something unexpected ({type(e).__name__})"
+    go(calls + (more if wide else []))
+    if more and not wide and combine(b, recs, isbn, series_names(store))[2] != "verified":
+        go(more)                                                # Apple allows few questions a minute, so only when it helps
+        calls = calls + more
+    elif wide:
+        calls = calls + more
     if not runner:
         ex.shutdown()
     if down and len(down) == len(calls):
@@ -509,6 +622,11 @@ def find(store, b, keys, force=False, isbn_scan=True, runner=None):
     if isbn and from_text and not any(r["hit"] for r in recs):
         f.pop("isbn", None)
     cov = covers(recs, b["kind"])
+    if wide and b["kind"] == "audio" and "AudiobookCovers" not in keys.get("off", ()):
+        try:
+            cov += audiobook_covers(title, who)
+        except Exception:
+            pass                                                # only extra pictures: never worth an error
     recs.sort(key=lambda r: -r["score"])
     seen, matches = set(), []
     for r in recs:
@@ -538,7 +656,7 @@ def record_fields(r, kind, known):
 
 def covers(recs, kind):
     """Best first; audiobook art is square, so ebooks only fall back to it."""
-    order = {"Audible": 0 if kind == "audio" else 9, "Hardcover": 1, "Google Books": 3, "Open Library": 2}
+    order = {"Audible": 0 if kind == "audio" else 9, "Apple Books": 1 if kind == "audio" else 9, "Hardcover": 2, "Google Books": 4, "Open Library": 3, "LibriVox": 5}
     ok = sorted((r for r in recs if r["score"] >= 80 and r.get("cover")), key=lambda r: (order.get(r["source"], 5), -r["score"]))
     return [{"url": u, "source": s} for u, s in dict.fromkeys((r["cover"], r["source"]) for r in ok)][:12]
 
@@ -559,7 +677,8 @@ def series_names(store):
 def keys_of(store):
     import os
     net.contact = store.setting("contact")
-    return {k: v for k, v in (("hardcover", os.environ.get("HARDCOVER_TOKEN") or store.setting("hardcover_token")),
+    return {k: v for k, v in (("region", store.setting("region") or "us"), ("off", [x for x in store.setting("sources_off").split(",") if x]),
+                              ("hardcover", os.environ.get("HARDCOVER_TOKEN") or store.setting("hardcover_token")),
                               ("google", os.environ.get("GOOGLE_BOOKS_KEY") or store.setting("google_key")),
                               ("comicvine", store.setting("comicvine_key"))) if v}
 
@@ -569,16 +688,17 @@ def test_sources(store):
     keys = keys_of(store)
     net.off.clear()
     tests = [("Open Library", openlibrary, True), ("Hardcover", hardcover, "hardcover" in keys),
-             ("Google Books", google, "google" in keys), ("Audible", audible, True)]
+             ("Google Books", google, "google" in keys), ("Audible", audible, True), ("Apple Books", apple, True), ("LibriVox", librivox, True)]
     out = []
     for name, fn, on in tests:
-        if not on:
-            out.append({"source": name, "ok": None, "msg": "Not set up"})
+        if not on or name in keys.get("off", ()):
+            out.append({"source": name, "ok": None, "msg": "Turned off" if name in keys.get("off", ()) else "Not set up"})
             continue
         t = time.time()
         try:
-            r = fn("The Way of Kings", "Brandon Sanderson", "", keys)
-            x = next((x for x in r if ratio(x["title"], "The Way of Kings") > 0.9), None)
+            q = ("Treasure Island", "Robert Louis Stevenson") if name == "LibriVox" else ("The Way of Kings", "Brandon Sanderson")
+            r = fn(*q, "", keys)
+            x = next((x for x in r if ratio(x["title"], q[0]) > 0.85), None)
             msg = f"Found {x['title']} by {', '.join(x['authors'][:1])}" + \
                 (f", {x['series']} #{fmt_index(x.get('index'))}" if x.get("series") else "") if x else "Answered, but didn't find the test book"
             out.append({"source": name, "ok": bool(x), "msg": f"{msg} ({time.time() - t:.1f}s)"})

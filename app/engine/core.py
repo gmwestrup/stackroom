@@ -1674,7 +1674,7 @@ def _sidecar_agrees(meta: dict, book: Book) -> bool:
             and similar(meta.get("series", ""), book.series or "") > 0.95)
 
 
-def embed_tags(book: Book, audio_paths, log=None):
+def embed_tags(book: Book, audio_paths, log=None, number=None):
     """Write the reviewed metadata into the COPIED audio files' tags (mutagen).
     Sets the fields Audiobookshelf reads: album=title, artist/albumartist=author,
     composer=narrator, series + series-part, and track numbers in playback order."""
@@ -1691,13 +1691,13 @@ def embed_tags(book: Book, audio_paths, log=None):
         HAVE_MV = False
     idx = fmt_series_index(book.series_index)
     idx_plain = (idx.lstrip("0") or "0") if idx else ""
-    total = len(audio_paths)
+    total = number[1] if number else len(audio_paths)     # number=(3, 12): this one file is part 3 of 12
     single = total == 1
     done = 0
-    for n, path in enumerate(audio_paths, 1):
+    for n, path in enumerate(audio_paths, number[0] if number else 1):
         ext = os.path.splitext(path)[1].lower()
         try:
-            if ext in (".m4b", ".m4a", ".aac"):
+            if ext in (".m4b", ".m4a", ".mp4", ".aac"):
                 f = MP4(path)
                 t = f.tags if f.tags is not None else f.add_tags() or f.tags
                 t["\xa9alb"] = [book.title]
@@ -1766,7 +1766,7 @@ def embed_tags(book: Book, audio_paths, log=None):
                     if val:
                         tags.delall("TXXX:" + key); tags.add(TXXX(encoding=3, desc=key, text=val))
                 tags.save(path, v2_version=3 if not HAVE_MV else 4)
-            elif ext in (".flac", ".ogg", ".opus"):
+            elif ext in (".flac", ".ogg", ".oga", ".opus"):
                 f = mutagen.File(path)
                 if f is None:
                     continue

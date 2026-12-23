@@ -26,8 +26,29 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Full test suite
         run: python tests/test_stackroom.py
+      - name: People, rights, reading apps and requests
+        run: python tests/test_people.py && python tests/test_requests.py
       - name: Start it and import a library
         run: python tests/start_check.py
+
+  real-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Calibre and FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends calibre ffmpeg libarchive-tools unar fonts-dejavu-core
+      - run: pip install -r requirements.txt
+      - name: Save into real files, read them back with other programs, undo
+        run: python tests/test_files.py
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Take over a real Calibre library
+        run: python tests/test_manage.py
+        env:
+          QT_QPA_PLATFORM: offscreen
 
   windows:
     runs-on: windows-latest

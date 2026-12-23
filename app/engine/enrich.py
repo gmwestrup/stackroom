@@ -888,7 +888,7 @@ def embed_cover(paths, jpeg: bytes, log=None) -> int:
     for p in paths:
         ext = os.path.splitext(p)[1].lower()
         try:
-            if ext in (".m4b", ".m4a", ".aac"):
+            if ext in (".m4b", ".m4a", ".mp4", ".aac"):
                 f = core.MP4(p)
                 if f.tags is None:
                     f.add_tags()
@@ -911,7 +911,7 @@ def embed_cover(paths, jpeg: bytes, log=None) -> int:
                 pic.width, pic.height, pic.depth = w, h, 24
                 f.add_picture(pic)
                 f.save()
-            elif ext in (".ogg", ".opus"):
+            elif ext in (".ogg", ".oga", ".opus"):
                 f = core.mutagen.File(p)
                 pic = Picture()
                 pic.type, pic.mime, pic.data = 3, mime, jpeg

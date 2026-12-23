@@ -20,17 +20,21 @@ from xml.sax.saxutils import escape
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "engine")]
 
-from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory, session  # noqa: E402
+from flask import Flask, Response, abort, g, has_request_context, jsonify, request, send_file, send_from_directory, session  # noqa: E402
 
 import core  # noqa: E402
+import extras as X  # noqa: E402
 import features as F  # noqa: E402
+import files as W  # noqa: E402
 import lookup as L  # noqa: E402
+import manage as M  # noqa: E402
+import people as P  # noqa: E402
 import scan as S  # noqa: E402
 import sync as Y  # noqa: E402
 from jobs import Runner  # noqa: E402
 from store import EDITABLE, Store, split_authors  # noqa: E402
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 IN_DOCKER = os.path.exists("/.dockerenv") or os.environ.get("STACKROOM_DOCKER") == "1"
 
 
@@ -47,6 +51,8 @@ app.json.sort_keys = False
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 ** 3
 db = Store(default_data())
 jobs = Runner()
+people = P.People(db)
+db.who = lambda: me()["id"] if has_request_context() else 0
 if not db.setting("secret"):
     db.set_setting("secret", secrets.token_hex(32))
 app.secret_key = db.setting("secret")
@@ -76,19 +82,66 @@ def same(a, b):
 _fails = {}
 
 
+def me():
+    return (getattr(g, "user", None) if has_request_context() else None) or P.OPEN
+
+
+def too_many(ip):
+    n, t = _fails.get(ip, (0, 0))
+    return n >= 8 and time.time() - t < 60
+
+
+def failed(ip):
+    n, t = _fails.get(ip, (0, 0))
+    _fails[ip] = (n + 1 if time.time() - t < 60 else 1, time.time())
+    if len(_fails) > 5000:
+        _fails.clear()
+
+
+def signed_in():
+    """Who is asking? None means nobody we know."""
+    pw = password()
+    if not pw and not people.on():
+        return P.OPEN
+    if pw and session.get("ok") == _pwtag(pw):             # the password from docker-compose.yml: always an admin, also when locked out
+        return {**P.OPEN, "name": "Admin"} if people.on() else P.OPEN
+    uid = session.get("uid")
+    if uid and session.get("tag") and same(session["tag"], people.tag(uid, app.secret_key.encode())):
+        u = people.get(uid)
+        if u:
+            return u
+    a = request.authorization
+    if request.path.startswith(("/opds", "/cover/", "/file/", "/converted/")) and a and a.password and not too_many(request.remote_addr):
+        if pw and same(a.password, pw):
+            return P.OPEN
+        u = people.check(a.username, a.password)
+        if u:
+            return u
+        failed(request.remote_addr)
+    return None
+
+
+WHOLE = re.compile(r"/api/(?:author-groups|authors/|dupes|run/(?:dupes|cleanup))")
+
+
 @app.before_request
 def gate():
+    if request.path.startswith("/koreader/"):
+        return None                           # signs in its own way
     if request.method not in ("GET", "HEAD") and request.headers.get("X-Stackroom") != "1":
         abort(403)                            # other websites can't send this header
-    pw = password()
-    if not pw or request.path in ("/", "/api/login") or request.path.startswith("/static/") or session.get("ok") == _pwtag(pw):
+    g.user = u = signed_in()
+    if request.path in ("/", "/api/login") or request.path.startswith("/static/"):
         return None
-    a = request.authorization
-    if request.path.startswith(("/opds", "/cover/", "/file/")) and a and a.password and same(a.password, pw):
-        return None
-    if request.path.startswith("/opds"):
-        return Response("Password needed", 401, {"WWW-Authenticate": 'Basic realm="Stackroom"'})
-    return jsonify(error="login"), 401
+    if u is None:
+        if request.path.startswith("/opds"):
+            return Response("Sign-in needed", 401, {"WWW-Authenticate": 'Basic realm="Stackroom"'})
+        return jsonify(error="login", names=people.on()), 401
+    if u["libs"] is not None and WHOLE.match(request.path):
+        return jsonify(error="This tool works on every library at once, and your account is limited to some of them."), 403
+    if not P.may(u, P.needs(request.method, request.path)):
+        return jsonify(error="Your account isn't allowed to do that. Ask whoever runs this Stackroom."), 403
+    return None
 
 
 def _pwtag(pw):
@@ -98,15 +151,48 @@ def _pwtag(pw):
 @app.post("/api/login")
 def login():
     ip = request.remote_addr
-    n, t = _fails.get(ip, (0, 0))
-    if n >= 5 and time.time() - t < 60:
+    if too_many(ip):
         return jsonify(error="Too many tries. Wait a minute."), 429
-    if same(str((request.json or {}).get("password", "")), password()):
-        session["ok"], session.permanent = _pwtag(password()), True
+    j = request.json or {}
+    name, pw = str(j.get("name") or ""), str(j.get("password") or "")
+    session.clear()
+    session.permanent = True
+    if password() and same(pw, password()) and (not name or not people.on() or name.lower() == "admin"):
+        session["ok"] = _pwtag(password())
         _fails.pop(ip, None)
         return jsonify(ok=True)
-    _fails[ip] = (n + 1 if time.time() - t < 60 else 1, time.time())
-    return jsonify(error="That password isn't right."), 403
+    u = people.check(name, pw) if people.on() else None
+    if u:
+        session["uid"], session["tag"] = u["id"], people.tag(u["id"], app.secret_key.encode())
+        _fails.pop(ip, None)
+        return jsonify(ok=True)
+    failed(ip)
+    return jsonify(error="That name and password don't match." if people.on() else "That password isn't right."), 403
+
+
+# ---------------------------------------------------------------------------
+# What this person may see
+# ---------------------------------------------------------------------------
+def mine(t="b."):
+    """SQL that keeps to the libraries this person may see."""
+    libs = me()["libs"]
+    return "" if libs is None else f" AND {t}lib_id IN ({','.join(str(int(x)) for x in libs) or '-1'})"
+
+
+def see(bid):
+    b = db.one("SELECT id, lib_id FROM books WHERE id=?", (bid,))
+    if not b or (me()["libs"] is not None and b["lib_id"] not in me()["libs"]):
+        abort(404)
+    return bid
+
+
+def pj():
+    return "LEFT JOIN progress p ON p.book_id=b.id AND p.user=" + str(int(me()["id"]))
+
+
+def card():
+    return ("b.id,b.kind,b.listen,b.title,b.author,b.series,b.series_index,b.year,b.formats,b.cover_v,b.health,b.rating,b.match,b.conf,p.pct,"
+            f"EXISTS(SELECT 1 FROM favs v WHERE v.book_id=b.id AND v.user={int(me()['id'])}) fav")
 
 
 @app.errorhandler(ValueError)
@@ -168,6 +254,15 @@ SORTS = {"title": "b.title_sort", "author": "b.author_sort, b.series, b.series_n
 
 def where(q):
     w, a = ["b.status=?"], [q.get("status") if q.get("status") in ("ok", "missing", "removed") else "ok"]
+    if me()["libs"] is not None:
+        w.append(mine()[5:])
+    if q.get("shelf"):
+        sh = shelf_row(int(q["shelf"]))
+        if sh["rule"]:
+            w2, a2 = where({k: v for k, v in json.loads(sh["rule"]).items() if k != "shelf"})
+            w.append(f"({w2})"); a += a2
+        else:
+            w.append("b.id IN (SELECT book_id FROM shelf_books WHERE shelf_id=?)"); a.append(sh["id"])
     if q.get("kind") == "audio":                      # also a Calibre book that has an audio format next to its EPUB
         w.append("b.listen=1")
     elif q.get("kind") in ("ebook", "comic", "magazine"):
@@ -190,13 +285,14 @@ def where(q):
                 "problem": "b.health<>''", "check": "b.conf<50 AND b.kind IN ('ebook','audio')",
                 "unverified": "b.match NOT IN ('verified','yours') AND b.kind IN ('ebook','audio')",
                 "nolookup": "b.match_ts=0 AND b.kind IN ('ebook','audio')", "notfound": "b.match='none'",
-                "verified": "b.match IN ('verified','yours')"}.get(need)
+                "verified": "b.match IN ('verified','yours')",
+                "unsaved": "b.dirty>0 AND b.lib_id IN (SELECT id FROM libraries WHERE allow_changes=1 AND kind<>'calibre')"}.get(need)
         if cond:
             w.append(cond)
     if q.get("fav"):
-        w.append("b.fav=1")
+        w.append("b.id IN (SELECT book_id FROM favs WHERE user=?)"); a.append(me()["id"])
     if q.get("reading"):
-        w.append("b.id IN (SELECT book_id FROM progress WHERE pct>0 AND pct<0.98)")
+        w.append("b.id IN (SELECT book_id FROM progress WHERE user=? AND pct>0 AND pct<0.98)"); a.append(me()["id"])
     toks = re.findall(r"[^\W_]+", q.get("q") or "")
     if toks:
         w.append("b.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
@@ -204,7 +300,11 @@ def where(q):
     return " AND ".join(w), a
 
 
-CARD = "b.id,b.kind,b.listen,b.title,b.author,b.series,b.series_index,b.year,b.formats,b.cover_v,b.health,b.fav,b.rating,b.match,b.conf,p.pct"
+def shelf_row(i):
+    sh = db.one("SELECT * FROM shelves WHERE id=? AND (user=? OR shared=1)", (i, me()["id"]))
+    if not sh:
+        raise ValueError("That shelf is no longer here.")
+    return sh
 
 
 @app.get("/api/books")
@@ -213,54 +313,69 @@ def books():
     w, a = where(q)
     page, per = max(0, int(q.get("page", 0))), min(200, int(q.get("per", 60)))
     sort = SORTS.get(q.get("sort"), SORTS["title"])
-    rows = db.all(f"SELECT {CARD} FROM books b LEFT JOIN progress p ON p.book_id=b.id WHERE {w} ORDER BY {sort} "
+    rows = db.all(f"SELECT {card()} FROM books b {pj()} WHERE {w} ORDER BY {sort} "
                   f"LIMIT ? OFFSET ?", (*a, per, page * per))
     return jsonify(total=db.val(f"SELECT COUNT(*) FROM books b WHERE {w}", a), books=[dict(r) for r in rows])
 
 
 @app.get("/api/summary")
 def summary():
-    g = dict(db.all("SELECT kind, COUNT(*) FROM books WHERE status='ok' GROUP BY kind"))
-    one = db.val
-    return jsonify(
-        version=VERSION, docker=IN_DOCKER, kinds=g, total=sum(g.values()),
-        listen=one("SELECT COUNT(*) FROM books b WHERE b.status='ok' AND b.listen=1"),
-        sync=one("SELECT COUNT(*) FROM sync_items s JOIN books b ON b.id=s.book_id WHERE s.state IN ('push','pull','conflict') AND b.status='ok'"),
-        authors=one("SELECT COUNT(*) FROM authors"),
-        series=one("SELECT COUNT(DISTINCT series) FROM books WHERE status='ok' AND series<>''"),
-        fixups=one("SELECT COUNT(*) FROM suggestions s JOIN books b ON b.id=s.book_id WHERE s.status='pending' AND b.status='ok'"),
-        dupes=one("SELECT COUNT(*) FROM dupe_groups WHERE status='open'"),
-        check=one("SELECT COUNT(*) FROM books WHERE status='ok' AND conf<50 AND kind IN ('ebook','audio')"),
-        verified=one("SELECT COUNT(*) FROM books WHERE status='ok' AND match IN ('verified','yours') AND kind IN ('ebook','audio')"),
-        nolookup=one("SELECT COUNT(*) FROM books WHERE status='ok' AND match_ts=0 AND kind IN ('ebook','audio')"),
-        problems=one("SELECT COUNT(*) FROM books WHERE status='ok' AND health<>''"),
-        missing=one("SELECT COUNT(*) FROM books WHERE status='missing'"),
-        libraries=[dict(r) for r in db.all("""SELECT l.*, (SELECT COUNT(*) FROM books b WHERE b.lib_id=l.id
-            AND b.status='ok') AS books FROM libraries l ORDER BY l.id""")],
-        password=bool(password()))
+    u, m = me(), mine("")
+    grp = dict(db.all(f"SELECT kind, COUNT(*) FROM books WHERE status='ok' {m} GROUP BY kind"))
+    one, does = db.val, lambda x: P.may(u, x)
+    sep = db.val("SELECT 1 FROM libraries WHERE allow_changes=1 AND kind<>'calibre' LIMIT 1")
+    d = dict(
+        version=VERSION, docker=IN_DOCKER, kinds=grp, total=sum(grp.values()), name=u["name"], people=people.on(), rights=sorted(u["rights"]), look=look(),
+        listen=one(f"SELECT COUNT(*) FROM books WHERE status='ok' AND listen=1 {m}"),
+        authors=one("SELECT COUNT(*) FROM authors") if not m else one(f"SELECT COUNT(DISTINCT x.author_id) FROM book_authors x JOIN books b ON b.id=x.book_id WHERE b.status='ok' {mine()}"),
+        series=one(f"SELECT COUNT(DISTINCT series) FROM books WHERE status='ok' AND series<>'' {m}"),
+        shelves=[dict(r) for r in db.all("SELECT id, name, rule<>'' smart, shared, user=? own FROM shelves WHERE user=? OR shared=1 ORDER BY name COLLATE NOCASE", (u["id"], u["id"]))],
+        libraries=[dict(r) for r in db.all(f"""SELECT l.*, (SELECT COUNT(*) FROM books b WHERE b.lib_id=l.id
+            AND b.status='ok') AS books FROM libraries l WHERE 1 {m.replace('lib_id', 'l.id')} ORDER BY l.id""")] if does("admin") else
+        [dict(r) for r in db.all(f"SELECT id, name, kind, managed, allow_changes FROM libraries WHERE 1 {m.replace('lib_id', 'id')} ORDER BY id")],
+        password=bool(password()), convert=bool(W.calibre_tool("ebook-convert")), arr={k: bool(db.setting(f"{k}_url") and db.setting(f"{k}_key")) for k in ("listenarr", "readmeabook", "kapowarr", "mylar", "komga")})
+    if does("edit"):
+        d.update(
+            fixups=one(f"SELECT COUNT(*) FROM suggestions s JOIN books b ON b.id=s.book_id WHERE s.status='pending' AND b.status='ok' {mine()}"),
+            check=one(f"SELECT COUNT(*) FROM books WHERE status='ok' AND conf<50 AND kind IN ('ebook','audio') {m}"),
+            verified=one(f"SELECT COUNT(*) FROM books WHERE status='ok' AND match IN ('verified','yours') AND kind IN ('ebook','audio') {m}"),
+            nolookup=one(f"SELECT COUNT(*) FROM books WHERE status='ok' AND match_ts=0 AND kind IN ('ebook','audio') {m}"),
+            problems=one(f"SELECT COUNT(*) FROM books WHERE status='ok' AND health<>'' {m}"),
+            missing=one(f"SELECT COUNT(*) FROM books WHERE status='missing' {m}"),
+            unsaved=one(f"SELECT COUNT(*) FROM books b WHERE b.status='ok' AND b.dirty>0 AND b.lib_id IN (SELECT id FROM libraries WHERE allow_changes=1 AND kind<>'calibre') {mine()}") if sep else 0)
+    if does("remove"):
+        d["dupes"] = one("SELECT COUNT(*) FROM dupe_groups WHERE status='open'")
+    if does("request"):
+        d["wants"] = one("SELECT COUNT(*) FROM wants WHERE state NOT IN ('here','stopped')")
+    if does("admin"):
+        d["sync"] = one("SELECT COUNT(*) FROM sync_items s JOIN books b ON b.id=s.book_id WHERE s.state IN ('push','pull','conflict') AND b.status='ok'")
+    return jsonify(d)
 
 
 @app.get("/api/book/<int:bid>")
 def book(bid):
-    b = db.one("""SELECT b.*, l.name AS lib, l.allow_changes, l.kind AS lib_kind, p.pct, p.pos FROM books b
-                  LEFT JOIN libraries l ON l.id=b.lib_id LEFT JOIN progress p ON p.book_id=b.id WHERE b.id=?""", (bid,))
+    see(bid)
+    b = db.one(f"""SELECT b.*, l.name AS lib, l.allow_changes, l.managed, l.kind AS lib_kind, p.pct, p.pos FROM books b
+                  LEFT JOIN libraries l ON l.id=b.lib_id {pj()} WHERE b.id=?""", (bid,))
     if not b:
         abort(404)
     d = dict(b)
+    d["fav"] = db.val("SELECT 1 FROM favs WHERE user=? AND book_id=?", (me()["id"], bid)) or 0
+    d["shelves"] = [r[0] for r in db.all("SELECT shelf_id FROM shelf_books WHERE book_id=?", (bid,))]
     d["edits"] = list(json.loads(b["edits"] or "{}"))
     d["authors"] = split_authors(b["author"])
     d["prov"] = json.loads(b["prov"] or "{}")
     d["filed"] = F.filed_as(b)
     d["files"] = [{"id": f["id"], "name": os.path.basename(f["path"]), "path": f["path"], "ext": f["ext"].lstrip("."),
                    "size": f["size"]} for f in db.files(bid)]
-    d["more"] = [dict(r) for r in db.all(f"""SELECT {CARD} FROM books b LEFT JOIN progress p ON p.book_id=b.id
-        WHERE b.series=? AND b.status='ok' AND b.kind=? AND b.id<>? ORDER BY b.series_num LIMIT 40""",
+    d["more"] = [dict(r) for r in db.all(f"""SELECT {card()} FROM books b {pj()}
+        WHERE b.series=? AND b.status='ok' AND b.kind=? AND b.id<>? {mine()} ORDER BY b.series_num LIMIT 40""",
                                          (b["series"], b["kind"], bid))] if b["series"] else []
     return jsonify(d)
 
 
 def kind_sql(k, t=""):
-    return {"audio": f"AND {t}listen=1", "ebook": f"AND {t}kind='ebook'", "comic": f"AND {t}kind='comic'",
+    return mine(t) + " " + {"audio": f"AND {t}listen=1", "ebook": f"AND {t}kind='ebook'", "comic": f"AND {t}kind='comic'",
             "magazine": f"AND {t}kind='magazine'", "comics": f"AND {t}kind IN ('comic','magazine')"}.get(k or "", "")
 
 
@@ -289,6 +404,7 @@ def series():
 
 @app.get("/cover/<int:bid>")
 def cover(bid):
+    see(bid)
     b = db.one("SELECT id,cover_v,cover_src,kind FROM books WHERE id=?", (bid,))
     p = F.get_cover(db, b, 1000 if request.args.get("l") else 400) if b else None
     if not p:
@@ -302,21 +418,36 @@ def file_row(fid):
     f = db.one("SELECT * FROM files WHERE id=?", (fid,))
     if not f:
         abort(404)
+    see(f["book_id"])
     if not os.path.isfile(f["path"]):
         abort(Response("This file is no longer on disk. Rescan the library to update the list.", 410))
     return f
 
 
+@app.get("/view/<int:fid>")
+def view_file(fid):
+    """For the player and the browser's PDF reader."""
+    f = file_row(fid)
+    if f["ext"] not in core.AUDIO_EXTS and f["ext"] != ".pdf":
+        abort(404)
+    return send_file(f["path"], download_name=os.path.basename(f["path"]), conditional=True)
+
+
 @app.get("/file/<int:fid>")
 def get_file(fid):
+    import io
     f = file_row(fid)
-    dl = request.args.get("view") is None
-    b = db.one("SELECT title,author,kind FROM books WHERE id=?", (f["book_id"],))
+    b = db.one("SELECT b.*, l.kind AS lk FROM books b JOIN libraries l ON l.id=b.lib_id WHERE b.id=?", (f["book_id"],))
     name = os.path.basename(f["path"])
-    if dl and f["ext"] not in core.AUDIO_EXTS:
+    if f["ext"] not in core.AUDIO_EXTS:
         who = split_authors(b["author"])[:1] if b["kind"] == "ebook" else []
         name = core.sanitize(" - ".join([b["title"], *who])) + f["ext"]
-    return send_file(f["path"], as_attachment=dl, download_name=name, conditional=True)
+    # an EPUB leaves with today's details and cover in it, also when the file itself may not be changed
+    data = X.fresh_epub(db, b, f["path"]) if f["ext"] == ".epub" and (b["dirty"] or b["lk"] == "calibre") and f["size"] < 200_000_000 else None
+    if b["kind"] == "ebook" and request.method == "GET":
+        X.remember(db, b["id"], name, data or f["path"])
+    return send_file(io.BytesIO(data) if data else f["path"], as_attachment=True, download_name=name, conditional=not data,
+                     mimetype=mimetypes.guess_type(name)[0] or "application/octet-stream")
 
 
 @app.get("/listen/<int:fid>")
@@ -345,6 +476,7 @@ def listen(fid):
 @app.get("/api/book/<int:bid>/zip")
 def get_zip(bid):
     """All parts of a multi-file audiobook, streamed as one zip."""
+    see(bid)
     fl, b = db.files(bid), db.one("SELECT title FROM books WHERE id=?", (bid,))
     if not fl:
         abort(404)
@@ -387,7 +519,11 @@ def pick(j):
     if j.get("filter") is not None:
         w, a = where(j["filter"])
         return [r[0] for r in db.all(f"SELECT b.id FROM books b WHERE {w} ORDER BY b.id", a)]
-    return [int(x) for x in j.get("ids", [])]
+    ids = [int(x) for x in j.get("ids", [])]
+    if me()["libs"] is not None:
+        ok = {r[0] for k in range(0, len(ids), 900) for r in db.all(f"SELECT id FROM books b WHERE id IN ({','.join('?' * len(ids[k:k + 900]))}) {mine()}", ids[k:k + 900])}
+        ids = [i for i in ids if i in ok]
+    return ids
 
 
 def plural(n, w):
@@ -397,7 +533,7 @@ def plural(n, w):
 @app.post("/api/edit")
 def edit():
     j = request.json
-    ids, f = pick(j), {k: v for k, v in j["fields"].items() if k in EDITABLE + ("rating", "fav")}
+    ids, f = pick(j), {k: v for k, v in j["fields"].items() if k in EDITABLE + ("rating",)}
     if j["fields"].get("kind") in ("comic", "magazine"):         # only between these two
         f["kind"] = j["fields"]["kind"]
         ids = [i for i in ids if db.val("SELECT kind FROM books WHERE id=?", (i,)) in ("comic", "magazine")]
@@ -421,6 +557,7 @@ def edit():
 
 @app.get("/api/book/<int:bid>/lookup")
 def lookup(bid):
+    see(bid)
     b = db.one("SELECT * FROM books WHERE id=?", (bid,))
     if not b:
         abort(404)
@@ -438,11 +575,11 @@ def lookup(bid):
 @app.get("/api/upnext")
 def upnext():
     """Finished number 3? Here is number 4."""
-    rows = db.all(f"""SELECT {CARD} FROM (SELECT x.series s, x.kind k, MAX(x.series_num) n, MAX(q.ts) ts FROM progress q JOIN books x
-        ON x.id=q.book_id WHERE q.pct>=0.98 AND x.series<>'' AND x.status='ok' GROUP BY x.series, x.kind) d
-        JOIN books b ON b.id=(SELECT y.id FROM books y LEFT JOIN progress z ON z.book_id=y.id WHERE y.series=d.s AND y.kind=d.k
+    rows = db.all(f"""SELECT {card()} FROM (SELECT x.series s, x.kind k, MAX(x.series_num) n, MAX(q.ts) ts FROM progress q JOIN books x
+        ON x.id=q.book_id WHERE q.user={int(me()['id'])} {mine('x.')} AND q.pct>=0.98 AND x.series<>'' AND x.status='ok' GROUP BY x.series, x.kind) d
+        JOIN books b ON b.id=(SELECT y.id FROM books y LEFT JOIN progress z ON z.book_id=y.id AND z.user={int(me()['id'])} WHERE y.series=d.s AND y.kind=d.k
         AND y.status='ok' AND y.series_num>d.n AND COALESCE(z.pct,0)<0.98 ORDER BY y.series_num LIMIT 1)
-        LEFT JOIN progress p ON p.book_id=b.id ORDER BY d.ts DESC LIMIT 24""")
+        {pj()} ORDER BY d.ts DESC LIMIT 24""")
     return jsonify([dict(r) for r in rows])
 
 
@@ -452,9 +589,9 @@ def mark():
     with db.tx() as c:
         for i in ids:
             if done:
-                c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,1,?)", (i, "{}", time.time()))
+                c.execute("INSERT OR REPLACE INTO progress(user,book_id,pos,pct,ts) VALUES(?,?,?,1,?)", (me()["id"], i, "{}", time.time()))
             else:
-                c.execute("DELETE FROM progress WHERE book_id=?", (i,))
+                c.execute("DELETE FROM progress WHERE user=? AND book_id=?", (me()["id"], i))
     return jsonify(ok=True, n=len(ids))
 
 
@@ -572,6 +709,7 @@ def sources_test():
 
 @app.post("/api/book/<int:bid>/cover")
 def put_cover(bid):
+    see(bid)
     if request.files.get("file"):
         data = request.files["file"].read(30_000_000)
         if not F.enrich.image_size(data)[0]:
@@ -598,12 +736,23 @@ def remove():
 
 @app.get("/api/history")
 def history():
-    return jsonify([dict(r) for r in db.all("""SELECT id,ts,label,undone,(SELECT COUNT(*) FROM changes c
-        WHERE c.batch_id=b.id) n FROM batches b ORDER BY id DESC LIMIT 200""")])
+    u, names = me(), {p["id"]: p["name"] for p in people.all()}
+    own = "" if "admin" in u["rights"] else f"WHERE b.user={int(u['id'])}"
+    return jsonify([{**dict(r), "by": names.get(r["user"], "")} for r in db.all(f"""SELECT id,ts,label,undone,user,(SELECT COUNT(*) FROM changes c
+        WHERE c.batch_id=b.id) n FROM batches b {own} ORDER BY id DESC LIMIT 200""")])
 
 
 @app.post("/api/undo/<int:batch>")
 def undo(batch):
+    b = db.one("SELECT * FROM batches WHERE id=?", (batch,))
+    if not b or ("admin" not in me()["rights"] and b["user"] != me()["id"]):
+        raise ValueError("Only an admin can undo what someone else did.")
+    meta = json.loads(b["meta"] or "{}")
+    if meta.get("added") and not b["undone"]:                 # books that were brought in: out they go again, to the trash folder
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+        F.with_moves(db, f"Took out again: {b['label']}", lambda c, x, m: (F.remove_books(db, c, x, meta["added"], m, stamp),
+                                                                          c.execute("UPDATE batches SET undone=1 WHERE id=?", (batch,))))
+        return jsonify(ok=True)
     err = db.undo(batch)
     if err:
         raise ValueError(err)
@@ -616,7 +765,7 @@ def undo(batch):
 @app.get("/api/fixups")
 def fixups():
     q = request.args
-    w, a = "s.status='pending' AND b.status='ok'", []
+    w, a = "s.status='pending' AND b.status='ok'" + mine(), []
     if q.get("kind"):
         w += " AND s.kind=?"; a.append(q["kind"])
     if q.get("level") == "sure":
@@ -645,6 +794,8 @@ def fixups():
 @app.post("/api/fixups/apply")
 def fix_apply():
     ids = [int(i) for i in request.json["ids"]]
+    if me()["libs"] is not None:
+        ids = [i for i in ids if db.val(f"SELECT 1 FROM suggestions s JOIN books b ON b.id=s.book_id WHERE s.id=? {mine()}", (i,))]
     only = {int(k): set(v) for k, v in (request.json.get("only") or {}).items()}
     if len(ids) > 60:
         return jsonify(job=jobs.add("Applying fix-ups", lambda j: f"{F.apply_suggestions(db, ids, j):,} applied").id)
@@ -803,6 +954,8 @@ def lib_update(i):
             raise ValueError("Wait for the running job to finish first.")
         with db.tx() as c:
             c.execute("DELETE FROM sync_items WHERE book_id IN (SELECT id FROM books WHERE lib_id=?)", (i,))
+            for t in ("favs", "shelf_books", "chapters", "docs"):
+                c.execute(f"DELETE FROM {t} WHERE book_id IN (SELECT id FROM books WHERE lib_id=?)", (i,))
             for t, k in (("files", "book_id"), ("book_authors", "book_id"), ("suggestions", "book_id"),
                          ("progress", "book_id"), ("fts", "rowid")):
                 c.execute(f"DELETE FROM {t} WHERE {k} IN (SELECT id FROM books WHERE lib_id=?)", (i,))
@@ -812,7 +965,21 @@ def lib_update(i):
             c.execute("DELETE FROM dupe_groups WHERE status='open'")
             c.execute("DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM book_authors)")
         return jsonify(ok=True)
+    if j.get("action") in ("manage", "follow"):
+        if jobs.busy():
+            raise ValueError("Wait for the running job to finish first.")
+        if j["action"] == "manage" and not M.writable(l["path"]):
+            raise ValueError("Stackroom can't write to that folder yet. In Docker, remove \u201c:ro\u201d from that "
+                             "folder's line in your compose file and update the stack. Then try again.")
+        fn = M.take_over if j["action"] == "manage" else M.give_back
+        return jsonify(job=jobs.add(f"Switch {l['name']}", lambda x: fn(db, i, x)).id)
+    if j.get("save") in ("ask", "auto"):
+        with db.tx() as c:
+            c.execute("UPDATE libraries SET save=? WHERE id=?", (j["save"], i))
+        return jsonify(ok=True)
     if j.get("kind") and j["kind"] != l["kind"]:
+        if l["managed"]:
+            raise ValueError("Stackroom runs this library, so it already reads everything in it.")
         if "calibre" in (l["kind"], j["kind"]) or j["kind"] not in ("audio", "mixed", "comics"):
             raise ValueError("A Calibre library stays a Calibre library. Remove it and add the folder again to read it differently.")
         with db.tx() as c:
@@ -821,6 +988,8 @@ def lib_update(i):
         return jsonify(ok=True, job=start_scan(db.one("SELECT * FROM libraries WHERE id=?", (i,))).id)
     if "allow_changes" in j:
         on = bool(j["allow_changes"])
+        if not on and l["managed"]:
+            raise ValueError("Stackroom runs this library, so it needs to change files there. Switch it back first.")
         if on:
             t = os.path.join(l["path"], ".stackroom-test")
             try:
@@ -835,43 +1004,6 @@ def lib_update(i):
         with db.tx() as c:
             c.execute("UPDATE libraries SET name=? WHERE id=?", (j["name"].strip(), i))
     return jsonify(ok=True)
-
-
-@app.post("/api/libraries/<int:i>/upload")
-def upload(i):
-    l = db.one("SELECT * FROM libraries WHERE id=?", (i,))
-    if not l or l["kind"] == "calibre" or not l["allow_changes"]:
-        raise ValueError("Turn on \u201cAllow file changes\u201d for a folder library before adding books to it.")
-    import shutil
-    import tempfile
-    n = 0
-    for up in request.files.getlist("files"):
-        name = core.sanitize(os.path.basename((up.filename or "").replace("\\", "/")))
-        ext = os.path.splitext(name)[1].lower()
-        ok = S.COMIC_EXTS | {".pdf"} if l["kind"] == "comics" else \
-            core.AUDIO_EXTS if l["kind"] == "audio" else S.ALL_EXTS
-        if ext not in ok:
-            raise ValueError(f"{name} doesn't belong in this kind of library.")
-        with tempfile.TemporaryDirectory(dir=db.data) as td:
-            t = os.path.join(td, name)
-            up.save(t)
-            if ext in S.COMIC_EXTS or l["kind"] == "comics":
-                kind, f, _ = S.read_comic(t, name)
-                folder = os.path.join(l["path"], "Magazines" if kind == "magazine" else "Comics", core.sanitize(f["series"]))
-            else:
-                b = next(iter(core.scan_library(td, True, True, lambda *a: None)), None)
-                if not b:
-                    raise ValueError(f"{name} couldn't be read.")
-                b.title = F.clean_title(b.title, b.author, b.series)[0].get("title", b.title)
-                b.author = (split_authors(db.canon_authors(b.author)) or [""])[0]
-                folder = b.dest_folder(l["path"])
-            os.makedirs(folder, exist_ok=True)
-            out = os.path.join(folder, name)
-            if os.path.exists(out):
-                raise ValueError(f"{name} is already in the library.")
-            shutil.copyfile(t, out)
-            n += 1
-    return jsonify(added=n, job=start_scan(l).id)
 
 
 @app.get("/api/browse")
@@ -908,11 +1040,12 @@ def settings():
                 if k.endswith("_url") and request.json[k].strip() and not re.match(r"https?://", request.json[k].strip()):
                     raise ValueError("The address needs to start with http:// or https://")
                 db.set_setting(k, request.json[k].strip())
+        more.settings_in(request.json)
         L.net.off.clear()
     k = L.keys_of(db)                               # keys are never sent back to the browser
     return jsonify(comicvine="comicvine" in k, hardcover="hardcover" in k, google="google" in k,
                    contact=db.setting("contact"), data=db.data, abs_url=db.setting("abs_url"), abs=bool(db.setting("abs_token")), look=look(),
-                   calibre_url=db.setting("calibre_url"), calibre_user=db.setting("calibre_user"), calibre=bool(db.setting("calibre_pass")))
+                   calibre_url=db.setting("calibre_url"), calibre_user=db.setting("calibre_user"), calibre=bool(db.setting("calibre_pass")), **more.settings_out())
 
 
 # ---------------------------------------------------------------------------
@@ -920,13 +1053,14 @@ def settings():
 # ---------------------------------------------------------------------------
 @app.post("/api/book/<int:bid>/progress")
 def progress(bid):
+    see(bid)
     j = request.json
     with db.tx() as c:
         if j.get("clear"):
-            c.execute("DELETE FROM progress WHERE book_id=?", (bid,))
+            c.execute("DELETE FROM progress WHERE user=? AND book_id=?", (me()["id"], bid))
         else:
-            c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)",
-                      (bid, json.dumps(j["pos"]), max(0, min(1, float(j["pct"]))), time.time()))
+            c.execute("INSERT OR REPLACE INTO progress(user,book_id,pos,pct,ts) VALUES(?,?,?,?,?)",
+                      (me()["id"], bid, json.dumps(j["pos"]), max(0, min(1, float(j["pct"]))), time.time()))
     return jsonify(ok=True)
 
 
@@ -934,6 +1068,7 @@ OPF = "{http://www.idpf.org/2007/opf}"
 
 
 def epub_file(bid):
+    see(bid)
     for f in db.files(bid):
         if f["ext"] == ".epub":
             return file_row(f["id"])["path"]
@@ -992,6 +1127,7 @@ VOID = "area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr"
 
 @app.get("/read/<int:bid>/<path:name>")
 def epub_part(bid, name):
+    see(bid)
     with zipfile.ZipFile(epub_file(bid)) as z:
         try:
             data = z.read(name)
@@ -1022,6 +1158,7 @@ def epub_part(bid, name):
 
 
 def comic_file(bid):
+    see(bid)
     for f in db.files(bid):
         if f["ext"] in S.COMIC_EXTS:
             return file_row(f["id"])["path"]
@@ -1079,10 +1216,11 @@ def opds_feed(title, self_url, entries, nxt=""):
 def opds():
     nav = [("Recently added", "sort=added"), ("Ebooks by author", "kind=ebook&sort=author"),
            ("Ebooks by title", "kind=ebook&sort=title"), ("Comics", "kind=comic&sort=series"),
-           ("Magazines", "kind=magazine&sort=series"), ("Audiobooks", "kind=audio&sort=author"), ("Favourites", "fav=1")]
+           ("Magazines", "kind=magazine&sort=series"), ("Audiobooks", "kind=audio&sort=author"), ("Favourites", "fav=1"), ("Reading now", "reading=1")]
+    nav += [(r["name"], f"shelf={r['id']}&sort=author") for r in db.all("SELECT id, name FROM shelves WHERE user=? OR shared=1 ORDER BY name", (me()["id"],))]
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return opds_feed("Stackroom", "/opds", [
-        f'<entry><title>{t}</title><id>stackroom:{i}</id><updated>{now}</updated><link rel="subsection" '
+        f'<entry><title>{escape(t)}</title><id>stackroom:{i}</id><updated>{now}</updated><link rel="subsection" '
         f'href="/opds/books?{escape(u)}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/></entry>'
         for i, (t, u) in enumerate(nav)])
 
@@ -1106,7 +1244,7 @@ def opds_books():
     for b in rows[:50]:
         t = b["title"] + (f" ({b['series']} #{b['series_index']})" if b["series"] and b["series_index"]
                           and b["kind"] in ("ebook", "audio") else "")
-        links = "".join(f'<link rel="http://opds-spec.org/acquisition" href="/file/{f["id"]}" length="{f["size"]}" '
+        links = "".join(f'<link rel="http://opds-spec.org/acquisition" href="/file/{f["id"]}" '
                         f'type="{mimetypes.guess_type("x" + f["ext"])[0] or "application/octet-stream"}"/>'
                         for f in db.files(b["id"])[:200])
         out.append(f'<entry><title>{e(t)}</title><id>stackroom:book:{b["id"]}</id>'
@@ -1121,6 +1259,10 @@ def opds_books():
     return opds_feed("Stackroom", request.full_path, text, nxt)
 
 
+import more  # noqa: E402
+more.attach(sys.modules[__name__])
+
+
 def serve(host=None, port=None):
     from waitress import serve as w
     host = host or os.environ.get("HOST") or ("0.0.0.0" if IN_DOCKER else "127.0.0.1")
@@ -1131,6 +1273,7 @@ def serve(host=None, port=None):
         for l in db.all("SELECT * FROM libraries"):
             start_scan(l, full=l["kind"] == "calibre")
     threading.Thread(target=keep_in_step, daemon=True).start()
+    threading.Thread(target=more.housekeeping, daemon=True).start()
     w(app, host=host, port=port, threads=12, channel_timeout=300, max_request_body_size=4 * 1024 ** 3)
 
 

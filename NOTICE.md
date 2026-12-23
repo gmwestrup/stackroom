@@ -15,7 +15,8 @@ Docker build install; their code is not in this repository.
 | [rarfile](https://github.com/markokr/rarfile) | ISC | `.cbr` comics |
 
 The Docker image also contains FFmpeg (LGPL/GPL), libarchive's `bsdtar` (BSD) and The Unarchiver's
-`unar` (LGPL), from Debian's packages.
+`unar` (LGPL), from Debian's packages. The `:full` image adds [Calibre](https://calibre-ebook.com) (GPL-3.0), whose
+command-line tools Stackroom starts as separate programs.
 
 **If you distribute a build.** A Docker image or a packaged `.exe` contains mutagen and PyMuPDF, so their
 GPL and AGPL terms apply to that build: in practice, keep the full source available to whoever gets it, as
@@ -29,5 +30,5 @@ replacement for mutagen. This is information, not legal advice.
   [licence text](docs/licenses/library-manager-LICENSE.txt).
 - `tests/compressed.rar` is a sample file from the rarfile project (ISC).
 
-Book details come from Open Library, Audible, Audnexus, Hardcover, Google Books and ComicVine when you ask
+Book details come from Open Library, Audible, Audnexus, Hardcover, Google Books, Apple Books, LibriVox, AudiobookCovers and ComicVine when you ask
 for them. None of their data is in this repository.

@@ -97,8 +97,12 @@ ok("held back" in m and not any("Unknown" in x for x in have), "unidentified boo
 while web.jobs.busy(): time.sleep(.05)
 ok(list(web.jobs.jobs.values())[-1].state == "failed", "refuses to export into the library")
 # upload
-r = c.post(f"/api/libraries/{ids['Books']}/upload", headers=HD, data={"files": (open(f"{LIB}/Books/Unsorted/peter.epub", "rb"), "x.epub")}, content_type="multipart/form-data"); ok(r.status_code == 200, r.data); wait()
-ok(os.path.exists(f"{LIB}/Books/J. M. Barrie/Peter Pan/x.epub"), "filed on arrival")
+def up(files, **f): r = c.post("/api/upload", headers=HD, data={"files": files, **f}, content_type="multipart/form-data"); assert r.status_code == 200, r.data; r.json["added"] and wait(); return r.json
+r = up([(open(f"{LIB}/Books/Unsorted/peter.epub", "rb"), "x.epub")], lib=ids["Books"]); ok(r["added"] == 0 and "already have" in r["notes"][0], ("same file twice", r))
+import zipfile as _z
+_b = io.BytesIO(open(f"{LIB}/Books/Unsorted/peter.epub", "rb").read()); _z.ZipFile(_b, "a").writestr("extra.txt", "another copy"); _b.seek(0)
+r = up([(_b, "x.epub")], lib=ids["Books"]); ok(r["added"] == 1, r)
+ok(os.path.exists(f"{LIB}/Books/J. M. Barrie/Peter Pan/Peter Pan.epub"), "filed on arrival")
 # safety
 ok(c.post("/api/remove", json={"ids": [1]}).status_code == 403, "needs header"); ok(c.get("/read/1/../../etc/passwd").status_code == 404, "traversal")
 shutil.move(f"{LIB}/Books", f"{LIB}/BooksX"); os.makedirs(f"{LIB}/Books"); t = get("/api/summary")["total"]; post(f"/api/libraries/{ids['Books']}", {"action": "scan"})
@@ -107,7 +111,7 @@ ok(list(web.jobs.jobs.values())[-1].state == "failed" and get("/api/summary")["t
 # web lookup
 import lookup as L, fake_web as W
 L.net._raw = W.raw; L.GAP = dict.fromkeys(L.GAP, 0); L.time.sleep = lambda s: None; png = make_library.cover("x", "y", 1); F.fetch_image = lambda u: png
-W.DOWN |= {"openlibrary.org", "api.audible.com"}; r = c.get(f"/api/book/{wf[0]['id']}/lookup"); ok(r.status_code == 502 and "can't be reached" in r.json["error"], r.data); W.DOWN.clear(); L.net.off.clear()
+W.DOWN |= {"openlibrary.org", "api.audible.com", "itunes.apple.com", "librivox.org"}; r = c.get(f"/api/book/{wf[0]['id']}/lookup"); ok(r.status_code == 502 and "can't be reached" in r.json["error"], r.data); W.DOWN.clear(); L.net.off.clear()
 def book_id(q): return find(q)[0]["id"]
 def look(t): return get(f"/api/book/{book_id(t)}/lookup")
 x = look("emma"); ok(x["level"] == "verified" and x["fields"]["author"] == "Jane Austen" and x["fields"]["year"] == "1815" and "series" not in x["fields"], x)   # not McCall Smith; a publisher's shelf is no series

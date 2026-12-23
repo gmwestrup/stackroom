@@ -13,7 +13,7 @@ from names import normalize_author, author_sort, title_sort
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries(
   id INTEGER PRIMARY KEY, name TEXT, path TEXT UNIQUE, kind TEXT,
-  allow_changes INT DEFAULT 0, last_scan REAL);
+  allow_changes INT DEFAULT 0, last_scan REAL, managed INT DEFAULT 0, was TEXT DEFAULT '', save TEXT DEFAULT 'ask');
 CREATE TABLE IF NOT EXISTS books(
   id INTEGER PRIMARY KEY, lib_id INT, src_key TEXT, kind TEXT, status TEXT DEFAULT 'ok',
   merged_into INT, title TEXT, title_sort TEXT, author TEXT, author_sort TEXT,
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS books(
   isbn TEXT, asin TEXT, narrator TEXT, description TEXT, tags TEXT, subtitle TEXT DEFAULT '', listen INT DEFAULT 0, duration REAL DEFAULT 0,
   size INT DEFAULT 0, formats TEXT, cover_src TEXT, cover_v INT DEFAULT 0, health TEXT,
   added REAL, edits TEXT, rating INT DEFAULT 0, fav INT DEFAULT 0, seen INT DEFAULT 0,
-  match TEXT DEFAULT '', match_ts REAL DEFAULT 0, prov TEXT, conf INT DEFAULT 0, note TEXT,
+  match TEXT DEFAULT '', match_ts REAL DEFAULT 0, prov TEXT, conf INT DEFAULT 0, note TEXT, dirty REAL DEFAULT 0,
   UNIQUE(lib_id, src_key));
 CREATE INDEX IF NOT EXISTS b_title ON books(status, title_sort);
 CREATE INDEX IF NOT EXISTS b_author ON books(status, author_sort, series, series_num);
@@ -33,17 +33,19 @@ CREATE INDEX IF NOT EXISTS b_listen_t ON books(status, title_sort) WHERE listen=
 CREATE INDEX IF NOT EXISTS b_listen_a ON books(status, author_sort, series, series_num) WHERE listen=1;
 CREATE INDEX IF NOT EXISTS b_series ON books(series, series_num);
 CREATE INDEX IF NOT EXISTS b_match ON books(status, match, id);
+CREATE INDEX IF NOT EXISTS b_dirty ON books(dirty) WHERE dirty>0;
 CREATE INDEX IF NOT EXISTS b_merged ON books(merged_into) WHERE merged_into IS NOT NULL;
 CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY, book_id INT, path TEXT, ext TEXT, size INT, pos INT);
 CREATE INDEX IF NOT EXISTS f_book ON files(book_id);
 CREATE INDEX IF NOT EXISTS f_size ON files(size);
+CREATE INDEX IF NOT EXISTS f_path ON files(path);
 CREATE TABLE IF NOT EXISTS authors(id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
 CREATE TABLE IF NOT EXISTS book_authors(book_id INT, author_id INT, pos INT, PRIMARY KEY(book_id, author_id));
 CREATE INDEX IF NOT EXISTS ba_author ON book_authors(author_id);
 CREATE TABLE IF NOT EXISTS chunks(lib_id INT, name TEXT, sig TEXT, PRIMARY KEY(lib_id, name));
 CREATE TABLE IF NOT EXISTS batches(
-  id INTEGER PRIMARY KEY, ts REAL, label TEXT, meta TEXT, undone INT DEFAULT 0);
+  id INTEGER PRIMARY KEY, ts REAL, label TEXT, meta TEXT, undone INT DEFAULT 0, user INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS changes(
   id INTEGER PRIMARY KEY, batch_id INT, book_id INT, before TEXT, after TEXT);
 CREATE INDEX IF NOT EXISTS c_batch ON changes(batch_id);
@@ -55,12 +57,22 @@ CREATE INDEX IF NOT EXISTS s_status ON suggestions(status, kind, score);
 CREATE TABLE IF NOT EXISTS dupe_groups(
   id INTEGER PRIMARY KEY, key TEXT, kind TEXT, reason TEXT, detail TEXT, ids TEXT, keep INT,
   merge INT DEFAULT 0, sure INT DEFAULT 0, status TEXT DEFAULT 'open');
-CREATE TABLE IF NOT EXISTS progress(book_id INTEGER PRIMARY KEY, pos TEXT, pct REAL, ts REAL);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE, pw TEXT, ko TEXT,
+  rights TEXT DEFAULT '[]', libs TEXT DEFAULT '', off INT DEFAULT 0, ts REAL);
+CREATE TABLE IF NOT EXISTS progress(user INT DEFAULT 0, book_id INT, pos TEXT, pct REAL, ts REAL, PRIMARY KEY(user, book_id));
+CREATE TABLE IF NOT EXISTS favs(user INT, book_id INT, PRIMARY KEY(user, book_id));
 CREATE TABLE IF NOT EXISTS sync_items(
   service TEXT, book_id INT, item_id TEXT, base TEXT DEFAULT '{}', diff TEXT DEFAULT '{}', state TEXT DEFAULT '',
   ts REAL, PRIMARY KEY(service, book_id));
 CREATE INDEX IF NOT EXISTS sy_state ON sync_items(service, state);
 DROP TABLE IF EXISTS abs_links;
+CREATE TABLE IF NOT EXISTS shelves(id INTEGER PRIMARY KEY, name TEXT, rule TEXT DEFAULT '', ts REAL, user INT DEFAULT 0, shared INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS shelf_books(shelf_id INT, book_id INT, ts REAL, PRIMARY KEY(shelf_id, book_id));
+CREATE TABLE IF NOT EXISTS chapters(book_id INTEGER PRIMARY KEY, src TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS wants(id INTEGER PRIMARY KEY, svc TEXT, ref TEXT, kind TEXT, title TEXT, author TEXT, asin TEXT, cover TEXT,
+  state TEXT DEFAULT 'asked', msg TEXT DEFAULT '', ts REAL, book_id INT, user INT DEFAULT 0, UNIQUE(svc, ref));
+CREATE TABLE IF NOT EXISTS docs(hash TEXT PRIMARY KEY, book_id INT);
+CREATE TABLE IF NOT EXISTS kosync(user INT, doc TEXT, progress TEXT, pct REAL, device TEXT, device_id TEXT, ts INT, PRIMARY KEY(user, doc));
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   title, author, series, extra, tokenize="unicode61 remove_diacritics 2", prefix='2 3');
@@ -71,6 +83,19 @@ EDITABLE = ("title", "subtitle", "author", "series", "series_index", "year", "pu
 
 
 AUDIO = (".m4b", ".m4a", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aac", ".wav", ".mp4", ".mka", ".aiff", ".aif")
+
+
+def tidy_up(folders, roots):
+    """Remove folders that a move left empty, never a library's own folder."""
+    top = {os.path.normcase(os.path.abspath(r)) for r in roots}
+    for d in folders:
+        while d and os.path.normcase(os.path.abspath(d)) not in top and \
+                any(os.path.normcase(os.path.abspath(d)).startswith(t.rstrip("/\\") + os.sep) for t in top):
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
 
 
 def split_authors(s):
@@ -102,6 +127,12 @@ def language(v):
     return ", ".join(out)
 
 
+def lang_code(v):
+    """English -> en, for the inside of a file."""
+    v = (v or "").split(",")[0].strip()
+    return next((k for k, n in LANG.items() if n and n.lower() == v.lower()), v if len(v) in (2, 3) else "")
+
+
 def fmt_index(v):
     """1.0 -> '1', 1.5 -> '1.5', '5-8' stays."""
     s = str(v if v is not None else "").strip()
@@ -126,7 +157,22 @@ class Store:
         listen = have and "listen" not in have                   # before 1.2
         if listen:
             self.w.execute("ALTER TABLE books ADD COLUMN listen INT DEFAULT 0")
+        old = have and "dirty" not in have                       # before 1.3
+        if old:
+            self.w.execute("ALTER TABLE books ADD COLUMN dirty REAL DEFAULT 0")
+            for k in ("managed INT DEFAULT 0", "was TEXT DEFAULT ''", "save TEXT DEFAULT 'ask'"):
+                self.w.execute(f"ALTER TABLE libraries ADD COLUMN {k}")
+        solo = have and "user" not in {r[1] for r in self.w.execute("PRAGMA table_info(progress)")}
+        if solo:                                                 # before people had their own place in a book
+            self.w.execute("ALTER TABLE progress RENAME TO progress_old")
+            self.w.execute("ALTER TABLE batches ADD COLUMN user INT DEFAULT 0")
         self.w.executescript(SCHEMA)
+        if solo:
+            self.w.execute("INSERT INTO progress(user,book_id,pos,pct,ts) SELECT 0,book_id,pos,pct,ts FROM progress_old")
+            self.w.execute("DROP TABLE progress_old")
+            self.w.execute("INSERT OR IGNORE INTO favs SELECT 0,id FROM books WHERE fav=1")
+        if old:                                                  # what you corrected so far isn't in the files yet
+            self.w.execute("UPDATE books SET dirty=1 WHERE status='ok' AND (cover_v>0 OR (edits IS NOT NULL AND edits NOT IN ('','{}')))")
         if listen:
             self.w.execute(f"UPDATE books SET listen=1 WHERE id IN (SELECT book_id FROM files WHERE ext IN ({','.join('?' * len(AUDIO))}))", AUDIO)
             # "Ebooks" folders skipped audio without a word: they now read both
@@ -139,6 +185,7 @@ class Store:
         self.w.commit()
         self.decisions = DecisionsDB(os.path.join(data_dir, "decisions.db"))
         self._aliases = None
+        self.who = lambda: 0                     # whose change this is; the web part fills it in
         self.touched = []                        # books whose details changed during the scan that is running
 
     def _open(self):
@@ -297,8 +344,8 @@ class Store:
 
     # -- changes you make (all undoable) --------------------------------------
     def new_batch(self, c, label, **meta):
-        return c.execute("INSERT INTO batches(ts,label,meta) VALUES(?,?,?)",
-                         (time.time(), label, json.dumps(meta))).lastrowid
+        return c.execute("INSERT INTO batches(ts,label,meta,user) VALUES(?,?,?,?)",
+                         (time.time(), label, json.dumps(meta), self.who())).lastrowid
 
     def edit(self, c, batch, bid, new, source="You"):
         """Change fields of one book; remembered as yours so a rescan keeps it."""
@@ -314,7 +361,7 @@ class Store:
             text["language"] = language(text["language"])
         if text.get("title") == "":
             text.pop("title")
-        other = {k: new[k] for k in ("status", "merged_into", "rating", "fav", "cover_v", "match", "match_ts", "conf",
+        other = {k: new[k] for k in ("status", "merged_into", "rating", "cover_v", "match", "match_ts", "conf",
                                        "note", "kind") if k in new}
         diff = {k: v for k, v in {**text, **other}.items() if (row[k] if row[k] is not None else "") != v}
         if not diff:
@@ -331,6 +378,8 @@ class Store:
                 prov[k] = source.get(k, "") if isinstance(source, dict) else source
         c.execute("INSERT INTO changes(batch_id,book_id,before,after) VALUES(?,?,?,?)",
                   (batch, bid, json.dumps(before), json.dumps(diff)))
+        if any(k in EDITABLE or k == "cover_v" for k in diff):
+            diff["dirty"] = time.time()                  # the files don't say this yet
         self._write(c, bid, {**diff, "edits": json.dumps(edits), "prov": json.dumps(prov)})
         return True
 
@@ -359,12 +408,35 @@ class Store:
                 except ValueError as e:
                     return str(e)
             moves = meta.get("moves", [])
+            if meta.get("put"):                                  # a file that was added or replaced: the new one steps aside
+                bid, p = meta["put"]
+                root = c.execute("SELECT l.path FROM libraries l JOIN books b ON b.lib_id=l.id WHERE b.id=?", (bid,)).fetchone()
+                if root and os.path.exists(p):
+                    t = os.path.join(root[0], ".stackroom-trash", time.strftime("%Y-%m-%d_%H%M%S") + "-undone", os.path.relpath(p, root[0]))
+                    os.makedirs(os.path.dirname(t), exist_ok=True)
+                    os.rename(p, t)
+                if not moves:
+                    c.execute("DELETE FROM files WHERE book_id=? AND path=?", (bid, p))
             clash = next((m for m in moves if os.path.exists(m[0]) or not os.path.exists(m[1])), None)
             if clash:
                 return f"Can't put {clash[0]} back: it is already there, or its copy is gone from the trash."
             for src, dst in moves:
                 os.makedirs(os.path.dirname(src), exist_ok=True)
                 shutil.move(dst, src)
+                c.execute("UPDATE files SET path=? WHERE path=?", (src, dst))
+                c.execute("UPDATE books SET cover_src=? WHERE cover_src=?", (src, dst))
+            if meta.get("put") and moves and os.path.exists(moves[0][0]):
+                c.execute("UPDATE files SET size=? WHERE book_id=? AND path=?", (os.path.getsize(moves[0][0]), meta["put"][0], moves[0][0]))
+            if meta.get("put"):
+                import manage
+                manage.refresh_formats(c, meta["put"][0])
+            tidy_up({os.path.dirname(d) for _, d in moves}, [r[0] for r in c.execute("SELECT path FROM libraries")])
+            if meta.get("saved"):
+                import files
+                try:
+                    files.put_back(self, c, batch_id)
+                except ValueError as e:
+                    return str(e)
             for k in meta.get("aliases", []):
                 self.decisions._exec("DELETE FROM aliases WHERE variant_key=?", (k,), commit=True)
             for k, v in meta.get("old_aliases", {}).items():
@@ -373,6 +445,8 @@ class Store:
             for ch in c.execute("SELECT * FROM changes WHERE batch_id=? ORDER BY id DESC", (batch_id,)).fetchall():
                 old = json.loads(ch["before"])
                 old["edits"] = old.pop("_edits")
+                if any(k in EDITABLE or k == "cover_v" for k in old):
+                    old["dirty"] = time.time()
                 # already sent to Calibre? then the old value is an edit of its own, or the next import would undo the undo
                 sy = c.execute("SELECT base FROM sync_items WHERE service='calibre' AND book_id=?", (ch["book_id"],)).fetchone()
                 if sy:

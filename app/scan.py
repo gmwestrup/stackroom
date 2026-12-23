@@ -56,6 +56,14 @@ def scan(store, lib, job, full=False):
     if not os.path.isdir(lib["path"]):
         raise RuntimeError(f"Can't find the folder {lib['path']}. Is the drive connected?")
     stamp = int(time.time())
+    if lib["managed"]:                                    # Stackroom runs this one: only look for files that came, went or moved
+        import manage
+        n, added, gone = manage.rescan(store, lib, job, stamp)
+        with store.tx() as c:
+            c.execute("UPDATE libraries SET last_scan=? WHERE id=?", (time.time(), lib["id"]))
+            c.execute("PRAGMA optimize")
+        store.backup()
+        return f"{n:,} books" + (f", {len(added):,} new" if added else "") + (f", {gone:,} no longer on disk" if gone else "")
     before = store.val("SELECT COUNT(*) FROM books WHERE lib_id=? AND status<>'missing'", (lib["id"],))
     if lib["kind"] == "calibre":
         n = scan_calibre(store, lib, job, stamp, full)
@@ -246,16 +254,8 @@ def scan_audio(store, lib, job, stamp, full):
     for i in range(0, len(items), 25):
         rows = []
         for it in items[i:i + 25]:
-            f, conf, note = sweep.fields(it)
-            pr = probe(store, it)
-            x = enrich.read_sidecar_extras(os.path.dirname(it.sources[0]))
-            for k in ("isbn", "language", "description"):
-                f[k] = f.get(k) or x.get(k, "")
-            f["description"] = strip_html(f["description"])
-            img = sorted((c for c in it.covers if os.path.isfile(c)),
-                         key=lambda p: (not re.search(r"cover|folder|front", os.path.basename(p), re.I), p))
-            rows.append((_key(root, it.sources[0]), f, _sizes(it.sources), dict(
-                cover_src=img[0] if img else "", health=pr["health"], duration=pr["duration"], conf=conf, note=note)))
+            key, _, f, files, extra = audio_row(store, root, it)
+            rows.append((key, f, files, extra))
         with store.tx() as c:
             for key, f, files, extra in rows:
                 store.upsert(c, lib["id"], key, "audio", f, files, stamp, **extra)
@@ -263,6 +263,23 @@ def scan_audio(store, lib, job, stamp, full):
     with store.tx() as c:
         c.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?)", (lib["id"], "*audio", sig))
     return len(items)
+
+
+def audio_row(store, root, it):
+    f, conf, note = sweep.fields(it)
+    if len(f["title"]) <= 3:                              # "ti.m4b" in the folder "Treasure Island", tagged "Treasure Island"
+        t = (core.read_audio_metadata(it.sources[0], multi=len(it.sources) > 1) or {}).get("title") or ""
+        if len(t) > 3 and core.similar(t, os.path.basename(os.path.dirname(it.sources[0]))) > 0.8:
+            f["title"] = t
+    pr = probe(store, it)
+    x = enrich.read_sidecar_extras(os.path.dirname(it.sources[0]))
+    for k in ("isbn", "language", "description"):
+        f[k] = f.get(k) or x.get(k, "")
+    f["description"] = strip_html(f["description"])
+    img = sorted((c for c in it.covers if os.path.isfile(c)),
+                 key=lambda p: (not re.search(r"cover|folder|front", os.path.basename(p), re.I), p))
+    return _key(root, it.sources[0]), "audio", f, _sizes(it.sources), dict(
+        cover_src=img[0] if img else "", health=pr["health"], duration=pr["duration"], conf=conf, note=note)
 
 
 def probe(store, it):
@@ -480,8 +497,9 @@ def epub_creators(path):
         with zipfile.ZipFile(path) as z:
             _, opf = enrich._epub_opf(z)
         out = []
+        said = {(m.get("refines") or "")[1:]: (m.text or "").strip() for m in opf.iter(f"{enrich.OPFNS}meta") if m.get("property") == "role"}
         for c in opf.iter(f"{enrich.DC}creator"):
-            role = c.get(f"{enrich.OPFNS}role") or "aut"
+            role = c.get(f"{enrich.OPFNS}role") or said.get(c.get("id") or "-") or "aut"      # EPUB 2 and EPUB 3 say it differently
             if c.text and role == "aut":
                 out += [a for a in re.split(r"\s*[;&]\s*", c.text.strip()) if a]
         return list(dict.fromkeys(out))

@@ -20,7 +20,7 @@ import lookup
 from library_db import author_key
 from names import clean_title, normalize_author
 from scan import comic_pages, open_archive, COMIC_EXTS
-from store import split_authors
+from store import split_authors, tidy_up
 
 try:
     from PIL import Image
@@ -223,7 +223,7 @@ def candidates(store, b, force=False):
         return {"level": "likely" if top else "none", "fields": top["fields"] if top else {}, "matches": m, "down": {},
                 "sources": {k: "ComicVine" for k in (top["fields"] if top else {})}, "swap": False,
                 "covers": [{"url": x["cover"], "source": "ComicVine"} for x in m[:8] if x["cover"]]}
-    return lookup.find(store, b, lookup.keys_of(store), force)
+    return lookup.find(store, b, lookup.keys_of(store), force, wide=True)
 
 
 def comicvine(store, b):
@@ -485,7 +485,7 @@ def remove_books(store, c, batch, bids, moves, stamp):
     """Take books out of the library. Files move to a trash folder only where
     you allowed changes; elsewhere the book is just hidden in Stackroom."""
     for bid in bids:
-        b = c.execute("""SELECT b.*, l.path AS root, l.allow_changes FROM books b
+        b = c.execute("""SELECT b.*, l.path AS root, l.allow_changes, l.managed FROM books b
                          JOIN libraries l ON l.id=b.lib_id WHERE b.id=?""", (bid,)).fetchone()
         if not b or b["status"] not in ("ok", "missing"):
             continue
@@ -493,8 +493,13 @@ def remove_books(store, c, batch, bids, moves, stamp):
             shared = {r[0] for r in c.execute("""SELECT f2.path FROM files f JOIN files f2 ON f2.path=f.path
                       AND f2.book_id<>f.book_id JOIN books x ON x.id=f2.book_id AND x.status='ok'
                       WHERE f.book_id=?""", (bid,))}
-            for f in c.execute("SELECT path FROM files WHERE book_id=? ORDER BY pos", (bid,)).fetchall():
-                src = f["path"]
+            paths = [r[0] for r in c.execute("SELECT path FROM files WHERE book_id=? ORDER BY pos", (bid,))]
+            if b["managed"] and not shared:                # nothing of it stays behind: cover, metadata.opf, cue sheet
+                import files
+                d = files.alone([p for p in paths if os.path.exists(p)])
+                if d and os.path.normcase(d) != os.path.normcase(b["root"]):
+                    paths += [os.path.join(d, n) for n in os.listdir(d) if os.path.join(d, n) not in paths and os.path.isfile(os.path.join(d, n))]
+            for src in paths:
                 rel = os.path.relpath(src, b["root"])
                 if src in shared or rel.startswith("..") or not os.path.exists(src):
                     continue
@@ -505,6 +510,7 @@ def remove_books(store, c, batch, bids, moves, stamp):
                     open(ign, "w").close()
                 os.rename(src, dst)
                 moves.append([src, dst])
+            tidy_up({os.path.dirname(p) for p in paths}, [b["root"]])
         store.edit(c, batch, bid, {"status": "removed"})
 
 
@@ -661,22 +667,12 @@ def filed_as(b):
 
 
 def export_comic(b, src, dest, cbz=False):
-    s = core.sanitize(b["series"] or b["title"])
+    from manage import comic_place
     ext = os.path.splitext(src)[1].lower()
     convert = cbz and ext == ".cbr"
     if convert:
         ext = ".cbz"
-    yr = f" ({b['year']})" if b["year"] else ""
-    if b["kind"] == "magazine":
-        i = b["series_index"] or ""
-        m = re.fullmatch(r"(\d{4})(\d\d)(\d\d)?", i)
-        name = f"{s} " + "-".join(filter(None, m.groups())) if m and m.group(2) != "00" else core.sanitize(b["title"])
-        folder = os.path.join(dest, "Magazines", s)
-    else:
-        i = b["series_index"] or ""
-        no = f"{int(float(i)):03d}" + (f"{float(i) % 1:.2g}"[1:] if float(i) % 1 else "") if re.fullmatch(r"\d+(\.\d+)?", i) else i
-        name = f"{s} #{no}{yr}" if no else core.sanitize(b["title"])
-        folder = os.path.join(dest, "Comics", s)
+    folder, name = comic_place(dest, b, "")
     os.makedirs(folder, exist_ok=True)
     out = os.path.join(folder, name + ext)
     if os.path.exists(out):

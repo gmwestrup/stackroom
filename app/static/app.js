@@ -14,7 +14,7 @@ async function api(url, body) {
   let r;
   try { r = await fetch(url, o) } catch { throw Error('Stackroom isn’t answering. Check that it is still running.') }
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401 && url !== '/api/login') { login(); throw Error('Please sign in.') }
+  if (r.status === 401 && url !== '/api/login') { login(j.names); throw Error('Please sign in.') }
   if (!r.ok) throw Error(j.error || `That didn’t work (error ${r.status}).`);
   return j;
 }
@@ -26,27 +26,31 @@ function toast(msg, undo) {
 const guard = fn => async (...a) => { const b = a[0]?.currentTarget; if (b?.tagName === 'BUTTON') b.disabled = true; try { return await fn(...a) } catch (e) { toast(e.message) } finally { if (b?.tagName === 'BUTTON') b.disabled = false } };
 const on = (s, ev, fn, r = document) => $$(s, r).forEach(e => e.addEventListener(ev, guard(fn)));
 
-function login() {
-  document.body.innerHTML = `<main style="grid-column:1/-1;display:grid;place-items:center;height:100vh"><form class="empty"><h1>Stackroom</h1><p class="soft">Enter the password for this library.</p><div class="bar"><input type="password" aria-label="Password" autofocus autocomplete="current-password"><button class="btn go">Open</button></div><p class="err"></p></form></main>`;
-  $('form').onsubmit = async e => { e.preventDefault(); try { await api('/api/login', {password: $('input').value}); location.reload() } catch (x) { $('.err').textContent = x.message } };
+const can = (...r) => !!S.rights?.some(x => r.includes(x));
+function login(names) {
+  if ($('#signin')) return;
+  document.body.innerHTML = `<main style="grid-column:1/-1;display:grid;place-items:center;min-height:100vh"><form class="empty" id="signin"><h1>Stackroom</h1><p class="soft">${names ? 'Sign in to open your library.' : 'Enter the password for this library.'}</p><div class="form" style="margin-bottom:14px">${names ? '<label for="ln">Name</label><input type="text" id="ln" autocomplete="username" autofocus>' : ''}<label for="lp">Password</label><input type="password" id="lp" autocomplete="current-password" ${names ? '' : 'autofocus'}></div><button class="btn go">Sign in</button><p class="err" style="margin-top:10px"></p></form></main>`;
+  $('form').onsubmit = async e => { e.preventDefault(); try { await api('/api/login', {name: $('#ln')?.value || '', password: $('#lp').value}); location.reload() } catch (x) { $('.err').textContent = x.message } };
 }
 
 /* ---------- navigation ---------- */
 const KIND = {ebook: ['Books', 'book'], audio: ['Audiobooks', 'audiobook'], comic: ['Comics', 'comic'], magazine: ['Magazines', 'issue']};
-const here = () => { const [p, q] = (location.hash.slice(2) || 'books?kind=ebook').split('?'), f = new URLSearchParams(q || ''), k = f.get('kind'), one = ['need', 'reading', 'fav', 'status'].find(x => f.get(x));
+const here = () => { const [p, q] = (location.hash.slice(2) || 'books?kind=ebook').split('?'), f = new URLSearchParams(q || ''), k = f.get('kind'), one = ['shelf', 'need', 'reading', 'fav', 'status'].find(x => f.get(x));
   if (p === 'shelf' || (p === 'books' && !one && ['comic', 'magazine'].includes(k))) return `#/shelf?kind=${k || 'comic'}`;
   if (p !== 'books') return `#/${p}`; if (one) return one === 'need' && f.get(one) === 'check' ? '#/books?need=check&sort=author' : `#/books?${one}=${f.get(one)}`; return k ? `#/books?kind=${k}` : '#/books' };
 async function summary() {
   S = await api('/api/summary');
   const k = S.kinds, cur = here();
   const d = (h, t, n, skip) => skip ? '' : `<button class="drawer" data-h="${h}" ${cur === h ? 'aria-current="page"' : ''}><span class="tag"><span>${t}</span>${n === undefined ? '' : `<b>${N(n)}</b>`}</span></button>`;
+  const grp = (t, ...x) => x.some(Boolean) ? `<div class="grp">${t}</div>` + x.filter(Boolean).join('') : '', ed = can('edit'), ad = can('admin'), get = can('request') && (Object.entries(S.arr).some(([a, on]) => on && a !== 'komga') || ad);
   $('#rail').innerHTML = `<div class="brand">Stackroom</div>` +
     d('#/books?kind=ebook', 'Books', k.ebook || 0) + d('#/books?kind=audio', 'Audiobooks', S.listen) + d('#/shelf?kind=comic', 'Comics', k.comic || 0) + d('#/shelf?kind=magazine', 'Magazines', k.magazine || 0) +
-    `<div class="grp">Look around</div>` + d('#/books', 'Everything', S.total) + d('#/authors', 'Authors', S.authors) + d('#/series', 'Series', S.series) +
-    d('#/books?reading=1', 'Reading now') + d('#/books?fav=1', 'Favourites') +
-    `<div class="grp">Get it right</div>` + d('#/lookup', 'Web lookup', S.nolookup) + d('#/fixups', 'Fix-ups', S.fixups) + d('#/books?need=check&sort=author', 'Needs checking', S.check) +
-    d('#/merge', 'Merge authors') + d('#/dupes', 'Duplicates', S.dupes) + d('#/books?need=problem', 'Damaged files', S.problems, !S.problems) + d('#/books?status=missing', 'Missing files', S.missing, !S.missing) +
-    `<div class="grp">Set up</div>` + d('#/libraries', 'Libraries', S.libraries.length) + d('#/export', 'Clean copy') + d('#/sync', 'Two-way sync', S.sync || undefined) + d('#/history', 'History') + d('#/settings', 'Settings');
+    grp('Look around', d('#/books', 'Everything', S.total), d('#/authors', 'Authors', S.authors), d('#/series', 'Series', S.series), d('#/books?reading=1', 'Reading now'), d('#/books?fav=1', 'Favourites')) +
+    grp('Shelves', ...S.shelves.map(x => d(`#/books?shelf=${x.id}`, esc(x.name)))) +
+    grp('Bring in', can('upload') && d('#/add', 'Add books'), get && d('#/get', 'Get new books', S.wants || undefined)) +
+    grp('Get it right', ed && d('#/lookup', 'Web lookup', S.nolookup), ed && d('#/fixups', 'Fix-ups', S.fixups), ed && d('#/books?need=check&sort=author', 'Needs checking', S.check), ed && S.unsaved > 0 && d('#/books?need=unsaved', 'Not in the files yet', S.unsaved),
+      ed && d('#/merge', 'Merge authors'), can('remove') && d('#/dupes', 'Duplicates', S.dupes), ed && d('#/books?need=problem', 'Damaged files', S.problems, !S.problems), ed && d('#/books?status=missing', 'Missing files', S.missing, !S.missing)) +
+    grp('Set up', ad && d('#/libraries', 'Libraries', S.libraries.length), ad && d('#/people', 'People'), ad && d('#/export', 'Clean copy'), ad && d('#/sync', 'Two-way sync', S.sync || undefined), ed && d('#/history', 'History'), ad && d('#/settings', 'Settings'), (S.people || !ad) && d('#/account', S.name ? esc(S.name) : 'My account'));
   $$('#rail .drawer').forEach(b => b.onclick = () => { if (location.hash === b.dataset.h) route(); else location.hash = b.dataset.h });
 }
 async function route() {
@@ -54,7 +58,7 @@ async function route() {
   const [p, q] = (location.hash.slice(2) || 'books?kind=ebook').split('?');
   view = {p, q: Object.fromEntries(new URLSearchParams(q || ''))};
   const f = VIEWS[p] || VIEWS.books;
-  try { const s = summary(); if (!S.libraries || ['libraries', 'lookup', 'shelf'].includes(p)) await s; else s.catch(() => {}); if (!S.libraries.length && !['libraries', 'settings', 'history'].includes(p)) return welcome(); await f(() => me === navN) }
+  try { const s = summary(); if (!S.libraries || ['libraries', 'lookup', 'shelf'].includes(p)) await s; else s.catch(() => {}); if (!S.libraries.length && !['libraries', 'settings', 'history', 'people', 'account'].includes(p)) return welcome(); await f(() => me === navN) }
   catch (e) { if (me === navN && $('#main')) $('#main').innerHTML = `<div class="empty"><h2>This page didn’t load</h2><p>${esc(e.message)}</p><button class="btn go">Try again</button></div>`, $('#main .btn').onclick = route }
 }
 const refresh = () => { const y = scrollY; return route().then(() => scrollTo(0, y)) };
@@ -63,7 +67,8 @@ const main = h => { $('#main').innerHTML = h };
 const head = (t, sub, right = '') => `<div class="head"><div class="grow"><h1>${t}</h1>${sub ? `<p>${sub}</p>` : ''}</div>${right}</div>`;
 
 function welcome() {
-  main(`<div class="empty"><h1>Point Stackroom at your books</h1><p style="margin-top:10px">Add your Calibre library, or any folder of ebooks, audiobooks or comics. Stackroom only reads it: nothing on disk is moved, renamed or rewritten.</p><button class="btn go">Add a library</button></div>`);
+  if (!can('admin')) return main('<div class="empty"><h1>Nothing here yet</h1><p style="margin-top:10px">No library has been opened to your account. Ask whoever runs this Stackroom.</p></div>');
+  main(`<div class="empty"><h1>Point Stackroom at your books</h1><p style="margin-top:10px">Add your Calibre library, or any folder of ebooks, audiobooks or comics. At first Stackroom only reads it: nothing on disk is moved, renamed or rewritten unless you say so later.</p><button class="btn go">Add a library</button></div>`);
   $('#main .btn').onclick = addLibrary;
 }
 
@@ -91,16 +96,16 @@ const VIEWS = {
   async books(live) {
     const q = {sort: 'title', ...view.q}, page = +q.page || 0;
     const j = await api('/api/books?' + new URLSearchParams({...q, page})); if (!live()) return;
-    const names = {check: ['Needs checking', 'The folder, file name and file didn’t agree, or there was no author. Look these up first.'], problem: ['Damaged files', 'These won’t open. Replace them with a good copy.']};
-    const t = q.author || q.series || (names[q.need] || [])[0] || (q.status === 'missing' ? 'Missing files' : q.status === 'removed' ? 'Removed' : q.fav ? 'Favourites' : q.reading ? 'Reading now' : (KIND[q.kind] || ['Everything'])[0]);
+    const names = {check: ['Needs checking', 'The folder, file name and file didn’t agree, or there was no author. Look these up first.'], problem: ['Damaged files', 'These won’t open. Replace them with a good copy.'], unsaved: ['Not in the files yet', 'You corrected these here. Saving writes the details and covers into the book files, so other programs and devices see them too. History can undo it.']}, shelf = S.shelves.find(x => x.id === +q.shelf);
+    const t = shelf?.name || q.author || q.series || (names[q.need] || [])[0] || (q.status === 'missing' ? 'Missing files' : q.status === 'removed' ? 'Removed' : q.fav ? 'Favourites' : q.reading ? 'Reading now' : (KIND[q.kind] || ['Everything'])[0]);
     const sub = (names[q.need] || [])[1] || (q.status === 'missing' ? 'These were in the library before, but the last scan didn’t find them.' : '');
     const pages = Math.ceil(j.total / 60), opt = (v, o, cur) => `<option value="${v}"${v === (cur || '') ? ' selected' : ''}>${o}</option>`;
     let gaps = '';
-    if (q.series && j.total < 200) { const n = new Set((await api('/api/books?per=200&' + new URLSearchParams({series: q.series, kind: q.kind || ''}))).books.map(b => +b.series_index).filter(x => x > 0 && x < 1000)); const mx = Math.max(0, ...n), miss = []; for (let i = 1; i < mx; i++) if (!n.has(i)) miss.push(i); if (miss.length && miss.length < 40) gaps = `You don’t have ${miss.length === 1 ? 'number' : 'numbers'} ${miss.join(', ')}.` }
-    main(`<div id="sel" hidden></div>` + head(esc(t), [pl(j.total, (KIND[q.kind] || [0, 'item'])[1]), sub, gaps].filter(Boolean).join('. ').replace(/\.\. /g, '. ')) +
+    if (q.series && j.total < 200) { const n = new Set((await api('/api/books?per=200&' + new URLSearchParams({series: q.series, kind: q.kind || ''}))).books.map(b => +b.series_index).filter(x => x > 0 && x < 1000)); const mx = Math.max(0, ...n), miss = []; for (let i = 1; i < mx; i++) if (!n.has(i)) miss.push(i); if (miss.length && miss.length < 40) gaps = `You don’t have ${miss.length === 1 ? 'number' : 'numbers'} ${miss.join(', ')}.${can('request') && ['audio', 'comic'].includes(q.kind) ? ` <a href="#/get?kind=${q.kind}&q=${encodeURIComponent(q.series)}">Look for ${miss.length === 1 ? 'it' : 'them'}</a>` : ''}` }
+    main(`<div id="sel" hidden></div>` + head(esc(t), [pl(j.total, (KIND[q.kind] || [0, 'item'])[1]), sub, gaps]  .filter(Boolean).join('. ').replace(/\.\. /g, '. '), (q.need === 'unsaved' && j.total ? `<button class="btn go" id="saveall">Save all ${N(j.total)} into the files</button>` : '') + (shelf ? shelf.own || can('admin') ? '<button class="btn" id="shset">Change this shelf</button>' : '' : Object.keys(view.q).some(k => ['kind', 'author', 'series', 'need', 'q', 'fav', 'format'].includes(k)) && (q.q || q.author || q.need) ? '<button class="btn" id="shnew">Keep this as a shelf</button>' : '')) +
       `<div class="bar"><input type="search" id="q" placeholder="Search title, author, series, ISBN" aria-label="Search" value="${esc(q.q)}">
       <select id="sort" aria-label="Sort by">${opt('title', 'By title', q.sort)}${opt('author', 'By author', q.sort)}${opt('series', 'By series', q.sort)}${opt('added', 'Newest first', q.sort)}${opt('year', 'By year', q.sort)}${opt('rating', 'By rating', q.sort)}${opt('size', 'Largest first', q.sort)}</select>
-      <select id="need" aria-label="Show">${opt('', 'Everything', q.need)}${opt('verified', 'Verified', q.need)}${opt('unverified', 'Not verified', q.need)}${opt('check', 'Needs checking', q.need)}${opt('notfound', 'Not found online', q.need)}${opt('author', 'No author', q.need)}${opt('series', 'No series', q.need)}${opt('isbn', 'No ISBN', q.need)}${opt('description', 'No description', q.need)}</select>
+      <select id="need" aria-label="Show">${opt('', 'Everything', q.need)}${opt('verified', 'Verified', q.need)}${can('edit') && S.unsaved ? opt('unsaved', 'Not in the files yet', q.need) : ''}${opt('unverified', 'Not verified', q.need)}${opt('check', 'Needs checking', q.need)}${opt('notfound', 'Not found online', q.need)}${opt('author', 'No author', q.need)}${opt('series', 'No series', q.need)}${opt('isbn', 'No ISBN', q.need)}${opt('description', 'No description', q.need)}</select>
       ${j.total ? `<button class="btn" id="pickall">Select all ${N(j.total)}</button>` : ''}</div>` +
       (j.books.length ? `<div class="grid">${j.books.map(card).join('')}</div>` : `<div class="empty"><h2>Nothing here</h2><p>${q.q ? 'Nothing matches that search. Try fewer words.' : q.kind === 'audio' && !S.listen ? 'No audio has been read yet. Under Libraries, check that your audiobook folder is listed, that it says “Audiobooks” or “Books and audiobooks”, then press Rescan.' : 'Nothing matches this view.'}</p></div>`) +
       pager(page, pages));
@@ -109,6 +114,9 @@ const VIEWS = {
     if (VIEWS.focus != null) { $('#q').focus(); $('#q').setSelectionRange(VIEWS.focus, VIEWS.focus); VIEWS.focus = null }
     $('#sort').onchange = e => ch({sort: e.target.value}); $('#need').onchange = e => ch({need: e.target.value});
     turnPages(pages, n => ch({page: n}));
+    if ($('#saveall')) on('#saveall', 'click', async () => { if (await ask(`Save details into ${pl(j.total, 'book')}?`, 'Each file is copied, changed, checked, and only then replaced. The old details are kept, so History can put them back. Large audiobooks take a few seconds each.', 'Save into the files')) { await api('/api/run/save', {filter: view.q}); poll() } });
+    if ($('#shnew')) on('#shnew', 'click', async () => { const ok = await ask('Keep this as a shelf', '<p>The shelf stays up to date by itself: new books that match appear on it.</p><div class="form"><label for="shn">Name</label><input type="text" id="shn"></div>', 'Make the shelf'); if (ok) { const x = await api('/api/shelves', {name: $('#shn').value, rule: view.q}); go('books', {shelf: x.id}) } });
+    if ($('#shset')) on('#shset', 'click', () => shelfSet(shelf));
     if (j.total) $('#pickall').onclick = () => { selAll = {...view.q}; delete selAll.page; selAll.n = j.total; $$('.bk input').forEach(i => i.checked = true); selBar() };
     if (q.reading && !page) { const u = await api('/api/upnext'); if (live() && u.length) $('#main').insertAdjacentHTML('beforeend', `<div class="sec"><h2>Up next</h2><div class="grid">${u.map(card).join('')}</div></div>`) }
     $$('.bk input').forEach(i => i.onchange = () => { selAll = null; i.checked ? sel.add(+i.dataset.id) : sel.delete(+i.dataset.id); selBar() });
@@ -127,7 +135,7 @@ const VIEWS = {
   async authors(live) { await list(live, 'authors', 'Authors', 'author') },
   async series(live) { await list(live, 'series', 'Series', 'series') },
   async lookup(live) {
-    const st = await api('/api/settings'); if (!live()) return;
+    const st = can('admin') ? await api('/api/settings') : {hardcover: 1, google: 1, off: []}; if (!live()) return;
     const tot = (S.kinds.ebook || 0) + (S.kinds.audio || 0);
     main(head('Web lookup', `${N(S.verified)} of ${N(tot)} books verified. ${N(S.nolookup)} not looked up yet.`) +
       `<div class="lib"><h2>Look up the next batch</h2><p>Each book is checked against every service below. It counts as <b>verified</b> when its ISBN matches, or when separate services agree on both title and author.</p>
@@ -137,10 +145,11 @@ const VIEWS = {
       <label class="opt"><input type="radio" name="la" value="fix"><span><b>Also correct title, author and series when verified</b><br><span class="soft">Faster. Your own edits are never touched, and History can undo the whole batch.</span></span></label>
       <label class="opt"><input type="radio" name="la" value="none"><span><b>Ask about everything</b></span></label></fieldset>
       <button class="btn go" id="run">Look them up</button> <span class="soft small">Expect roughly 20 to 40 books a minute. The services limit how fast anyone may ask.</span></div>
-      <div class="lib"><h2>Where the details come from</h2><dl class="meta"><dt>Open Library</dt><dd>Titles, authors, first publication year</dd><span class="from">Always on</span><dt>Audible</dt><dd>Audiobooks and narrators, plus series numbers for ebooks</dd><span class="from">Always on</span>
-      <dt>Hardcover</dt><dd>Best for series and order, descriptions, covers</dd><span class="from">${st.hardcover ? 'On' : 'Needs a free token'}</span><dt>Google Books</dt><dd>Descriptions, publishers, ISBNs</dd><span class="from">${st.google ? 'On' : 'Needs a free key'}</span></dl>
-      <div class="bar" style="margin-top:14px"><button class="btn" id="test">Test the services</button><button class="btn" id="keys">Add keys</button></div><div id="tr"></div></div>`);
-    $('#keys').onclick = () => go('settings');
+      <div class="lib"><h2>Where the details come from</h2><dl class="meta"><dt>Open Library</dt><dd>Titles, authors, first publication year</dd><span class="from">Always on</span><dt>Audible</dt><dd>Audiobooks, narrators and length, plus series numbers for ebooks</dd><span class="from">Always on</span>
+      <dt>Hardcover</dt><dd>Best for series and order, descriptions, covers</dd><span class="from">${st.hardcover ? 'On' : 'Needs a free token'}</span><dt>Google Books</dt><dd>Descriptions, publishers, ISBNs</dd><span class="from">${st.google ? 'On' : 'Needs a free key'}</span>
+      <dt>Audnexus</dt><dd>Audible’s chapter lists, and audiobooks no longer sold</dd><span class="from">With Audible</span><dt>Apple Books</dt><dd>A second opinion on audiobooks, and large covers. Asked only when Audible isn’t sure</dd><span class="from">${st.off?.includes('Apple Books') ? 'Off' : 'On'}</span><dt>LibriVox</dt><dd>Free recordings of old books, with their readers</dd><span class="from">${st.off?.includes('LibriVox') ? 'Off' : 'On'}</span><dt>AudiobookCovers</dt><dd>Extra square covers when you look up one book</dd><span class="from">${st.off?.includes('AudiobookCovers') ? 'Off' : 'On'}</span></dl>
+      <div class="bar" style="margin-top:14px"><button class="btn" id="test">Test the services</button>${can('admin') ? '<button class="btn" id="keys">Keys and countries</button>' : ''}</div><div id="tr"></div></div>`);
+    if ($('#keys')) $('#keys').onclick = () => go('settings');
     on('#test', 'click', async () => { $('#tr').innerHTML = '<p class="soft">Asking each service about The Way of Kings…</p>'; const r = await api('/api/sources/test'); $('#tr').innerHTML = r.map(x => `<p><b>${esc(x.source)}</b> <span class="${x.ok === false ? 'err' : 'soft'}">${esc(x.msg)}</span></p>`).join('') });
     on('#run', 'click', async () => { const w = $('#lw').value, f = w === 'ebook' || w === 'audio' ? {need: 'nolookup', kind: w} : {need: w}; await api('/api/run/metadata', {filter: f, limit: +$('#ln').value, auto: $('[name=la]:checked').value, again: w === 'notfound'}); toast('Started. You can keep using Stackroom.'); poll() });
   },
@@ -191,19 +200,6 @@ const VIEWS = {
     $$('.dcop input').forEach(i => i.onchange = () => $$('.dcop', i.closest('article')).forEach(d => d.classList.toggle('keep', $('input', d).checked)));
     on('[data-r]', 'click', async e => { const a = e.target.closest('article'), id = +a.dataset.g, how = e.target.dataset.r; if (how === 'no') await api('/api/dupes/dismiss', {group: id}); else { const r = await api('/api/dupes/resolve', {group: id, how, keep: +$('input:checked', a).value}); toast(how === 'merge' ? 'Formats combined' : `${pl(r.removed, 'copy').replace('copys', 'copies')} set aside`, r.batch) } a.remove(); summary(); if (!$('main article')) refresh() });
   },
-  async libraries(live) {
-    const T = {calibre: 'Calibre library', audio: 'Audiobooks', mixed: 'Books and audiobooks', comics: 'Comics and magazines'};
-    main(head('Libraries', 'Folders Stackroom reads. Rescan after adding books on disk.', '<button class="btn go" id="add">Add a library</button>') + S.libraries.map(l => `<article class="lib" data-l="${l.id}"><h2>${esc(l.name)}</h2><div class="path">${esc(l.path)}</div><div class="soft">${l.kind === 'calibre' ? T.calibre : `<select data-t aria-label="What this folder holds">${['mixed', 'audio', 'comics'].map(k => `<option value="${k}"${k === l.kind ? ' selected' : ''}>${T[k]}</option>`).join('')}</select>`} ${pl(l.books, 'item')}${l.last_scan ? `, scanned ${new Date(l.last_scan * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}` : ''}</div>
-      <label class="opt"><input type="checkbox" data-c ${l.allow_changes ? 'checked' : ''}><span>Allow file changes<br><span class="soft small">Off: Stackroom never touches these files. On: duplicates and removed books move to a trash folder inside the library${l.kind === 'calibre' ? '. Calibre will then report those files as missing, so leave this off while you still use Calibre' : ', and you can add books from here'}.</span></span></label>
-      <div class="bar"><button class="btn" data-s>Rescan</button>${l.kind !== 'calibre' && l.allow_changes ? '<label class="btn">Add books<input type="file" multiple hidden data-u></label>' : ''}<button class="btn bad" data-f>Remove from Stackroom</button></div></article>`).join(''));
-    const id = e => e.target.closest('article').dataset.l;
-    $('#add').onclick = addLibrary;
-    on('[data-s]', 'click', async e => { await api('/api/libraries/' + id(e), {action: 'scan'}); poll() });
-    on('[data-c]', 'change', async e => { try { await api('/api/libraries/' + id(e), {allow_changes: e.target.checked}); refresh() } catch (x) { e.target.checked = !e.target.checked; throw x } });
-    on('[data-t]', 'change', async e => { await api('/api/libraries/' + id(e), {kind: e.target.value}); toast('Reading the folder again'); poll() });
-    on('[data-f]', 'click', async e => { const i = id(e), l = S.libraries.find(l => l.id == i); if (await ask(`Remove ${esc(l.name)} from Stackroom?`, 'Your files stay where they are. Corrections you made to these books here are forgotten and can’t be brought back.', 'Remove', 1)) { await api('/api/libraries/' + i, {action: 'forget'}); refresh() } });
-    on('[data-u]', 'change', async e => { const f = new FormData(); [...e.target.files].forEach(x => f.append('files', x)); toast('Adding books…'); const r = await api(`/api/libraries/${id(e)}/upload`, f); toast(`${pl(r.added, 'file')} added`); poll() });
-  },
   async export() {
     main(head('Clean copy', 'Copy your library into tidy Author / Series / Title folders, ready for Audiobookshelf, Calibre or a backup.') + `<div class="lib"><p>Every copy gets the corrected details written inside it, with a cover and a metadata file alongside. Your originals are only read. Damaged books and books without an author are held back.</p>
       <div class="form" style="max-width:640px"><label for="ek">Which books</label><select id="ek"><option value="">Everything</option><option value="ebook">Books</option><option value="audio">Audiobooks</option><option value="comic">Comics</option><option value="magazine">Magazines</option></select><label for="en">Only if</label><select id="en"><option value="verified">Verified or confirmed</option><option value="">Any</option></select><label for="ec">Comics</label><label class="opt" style="padding:0;color:inherit"><input type="checkbox" id="ec"><span>Turn .cbr files into .cbz</span></label><label for="ed">Copy to</label><span style="display:flex;gap:8px"><input type="text" id="ed" value="${esc(store.get('dest', ''))}"><button class="btn" id="eb">Browse</button></span></div>
@@ -237,29 +233,8 @@ const VIEWS = {
   },
   async history(live) {
     const h = await api('/api/history'); if (!live()) return;
-    main(head('History', 'Every change you make can be undone, newest first.') + (h.length ? `<div class="lib"><dl class="meta">${h.map(b => `<dt class="small">${new Date(b.ts * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}</dt><dd>${esc(b.label)} <span class="soft small">${pl(b.n, 'change')}</span></dd><span class="from">${b.undone ? 'Undone' : `<button class="link" data-z="${b.id}">Undo</button>`}</span>`).join('')}</dl></div>` : '<div class="empty"><h2>No changes yet</h2></div>'));
+    main(head('History', 'Every change you make can be undone, newest first.') + (h.length ? `<div class="lib"><dl class="meta">${h.map(b => `<dt class="small">${new Date(b.ts * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}</dt><dd>${esc(b.label)} <span class="soft small">${b.n ? pl(b.n, 'change') : ''}${b.by ? `${b.n ? ', ' : ''}by ${esc(b.by)}` : ''}</span></dd><span class="from">${b.undone ? 'Undone' : `<button class="link" data-z="${b.id}">Undo</button>`}</span>`).join('')}</dl></div>` : '<div class="empty"><h2>No changes yet</h2></div>'));
     on('[data-z]', 'click', async e => { await api('/api/undo/' + e.target.dataset.z, {}); toast('Undone'); refresh() });
-  },
-  async settings(live) {
-    const s = await api('/api/settings'); if (!live()) return;
-    const row = (k, l, has, note) => `<label for="${k}">${l}</label><div><input type="${k === 'contact' ? 'text' : 'password'}" id="${k}" autocomplete="off" placeholder="${has && k !== 'contact' ? 'Saved. Type to replace' : ''}" value="${k === 'contact' ? esc(s.contact) : ''}"><div class="small soft">${note}</div></div>`;
-    main(head('Settings') + `<div class="lib" id="look"><h2>Colours</h2><div class="sws">${Object.entries(LOOKS).map(([n, [a, b]]) => `<label><input type="radio" name="sw" value="${a} ${b}" ${s.look.main === a && s.look.acc === b ? 'checked' : ''}><span class="sw" style="background:${a}"><i style="background:${b}"></i></span>${n}</label>`).join('')}</div>
-      <div class="form" style="max-width:520px"><label for="cm">Main colour</label><input type="color" id="cm" value="${s.look.main}"><label for="ca">Highlight colour</label><input type="color" id="ca" value="${s.look.acc}"><label for="cd">Background</label><select id="cd"><option value="auto">Same as my device</option><option value="light">Light</option><option value="dark">Dark</option></select></div><p class="soft small" style="margin-top:10px">Changes show straight away and are saved for every device. Very light main colours are darkened so the text stays readable.</p></div>
-      <div class="lib"><h2>Better lookups</h2><p>Stackroom works without these. The Hardcover token makes the biggest difference: it knows series and reading order.</p><div class="form">
-      ${row('hardcover_token', 'Hardcover', s.hardcover, 'Free. Sign in at hardcover.app, then open Settings and Hardcover API. Tokens expire, so you may need a fresh one each year.')}${row('google_key', 'Google Books', s.google, 'Free. Make an API key at console.cloud.google.com with the Books API turned on.')}${row('comicvine_key', 'ComicVine', s.comicvine, 'Free. For comics. Get it at comicvine.gamespot.com/api.')}${row('contact', 'Your email', 1, 'Optional. Sent only to the book services with each question. Open Library answers people who identify themselves three times faster.')}</div>
-      <div class="bar" style="margin-top:14px"><button class="btn go" id="save">Save</button></div></div>
-      <div class="lib" id="set-calibre"><h2>Calibre</h2><p>For two-way sync. In Calibre, open Preferences, then <b>Sharing over the net</b>. Turn on <b>Require username and password</b>, add a user under <b>User accounts</b> who may make changes, then start the server.</p><div class="form"><label for="calibre_url">Address</label><input type="text" id="calibre_url" placeholder="http://192.168.1.10:8080" value="${esc(s.calibre_url)}"><label for="calibre_user">User name</label><input type="text" id="calibre_user" autocomplete="off" value="${esc(s.calibre_user)}"><label for="calibre_pass">Password</label><input type="password" id="calibre_pass" autocomplete="new-password" placeholder="${s.calibre ? 'Saved. Type to replace' : ''}"></div>
-      <div class="bar" style="margin-top:14px"><button class="btn go" data-test="calibre">Save and test</button><span></span></div></div>
-      <div class="lib" id="set-abs"><h2>Audiobookshelf</h2><p>For two-way sync. In Audiobookshelf, sign in as an admin, open Settings, then <b>API Keys</b>, and make a key.</p><div class="form"><label for="abs_url">Address</label><input type="text" id="abs_url" placeholder="http://192.168.1.10:13378" value="${esc(s.abs_url)}"><label for="abs_token">API key</label><input type="password" id="abs_token" autocomplete="off" placeholder="${s.abs ? 'Saved. Type to replace' : ''}"></div>
-      <div class="bar" style="margin-top:14px"><button class="btn go" data-test="abs">Save and test</button><span></span></div></div>
-      <div class="lib"><h2>Read on other devices</h2><p>Add this address to KOReader, Moon+ Reader, Panels or any app that supports OPDS catalogues:</p><p><b>${esc(location.origin)}/opds</b></p></div>
-      <div class="lib"><h2>Good to know</h2><p class="soft">Stackroom ${esc(S.version)}. Its database and covers are in <span class="path">${esc(s.data)}</span>. Back up that folder to keep your corrections. ${S.password ? 'A password is set.' : 'No password is set, so keep it on your home network.'}</p></div>`);
-    const paint = guard(async () => { const k = {main: deep($('#cm').value), acc: $('#ca').value, mode: $('#cd').value}, h = document.documentElement; h.style.setProperty('--main', k.main); h.style.setProperty('--acc', k.acc); h.dataset.mode = k.mode; $$('[name=sw]').forEach(x => x.checked = x.value === `${k.main} ${k.acc}`); clearTimeout(paint.t); paint.t = setTimeout(() => api('/api/settings', {look: k}).catch(e => toast(e.message)), 300) });
-    $('#cd').value = s.look.mode; $('#cd').onchange = $('#cm').oninput = $('#ca').oninput = () => paint();
-    $$('[name=sw]').forEach(x => x.onchange = () => { [$('#cm').value, $('#ca').value] = x.value.split(' '); paint() });
-    on('[data-test]', 'click', async e => { const v = e.target.dataset.test, m = e.target.nextElementSibling, b = {}; $$('input', e.target.closest('.lib')).forEach(i => { if (i.type !== 'password' || i.value.trim()) b[i.id] = i.value }); m.className = 'soft'; m.textContent = 'Testing…'; try { await api('/api/settings', b); m.innerHTML = esc((await api(`/api/sync/${v}/test`, {})).msg) + ' <a href="#/sync">Open Two-way sync</a>' } catch (x) { m.className = 'err'; m.textContent = x.message } });
-    if (VIEWS.jump) { $('#set-' + VIEWS.jump).scrollIntoView(); VIEWS.jump = null }
-    on('#save', 'click', async () => { const b = {contact: $('#contact').value}; for (const k of ['hardcover_token', 'google_key', 'comicvine_key']) if ($('#' + k).value.trim()) b[k] = $('#' + k).value; await api('/api/settings', b); toast('Saved'); refresh() });
   }
 };
 const diff = (ch, src) => { let p = {}; try { p = JSON.parse(src) } catch {} const cut = s => s.length > 220 ? s.slice(0, 220) + '…' : s; return ch.map(([k, a, b]) => `<label><input type="checkbox" checked value="${k}"><span>${LABEL[k]}</span><span>${a ? `<del>${esc(cut(a))}</del> ` : ''}<ins>${esc(cut(b)) || '(blank)'}</ins>${typeof p === 'object' && p[k] ? ` <span class="soft small">${esc(p[k])}</span>` : ''}</span></label>`).join('') };
@@ -276,12 +251,18 @@ async function list(live, what, t, key) {
 /* ---------- acting on several books ---------- */
 function selBar() {
   const n = selAll ? selAll.n : sel.size, b = $('#sel'); b.hidden = !n; $('#main').classList.toggle('picking', !!n); if (!n) return;
-  b.innerHTML = `<b>${pl(n, 'book')} selected</b><button class="btn" data-x="look">Look up</button><button class="btn" data-x="edit">Edit details</button><button class="btn" data-x="copy">Clean copy</button><button class="btn" data-x="read">Mark read</button><button class="btn" data-x="unread">Mark unread</button>${['comic', 'magazine'].includes(view.q.kind) ? `<button class="btn" data-x="move">Move to ${view.q.kind === 'comic' ? 'Magazines' : 'Comics'}</button>` : ''}<button class="btn" data-x="rm">Remove</button><button class="btn" data-x="none">Clear</button>`;
+  const x = (k, t, on = 1) => on ? `<button class="btn" data-x="${k}">${t}</button>` : '', run = S.libraries.some(l => l.managed), wr = S.libraries.some(l => l.allow_changes && l.kind !== 'calibre');
+  b.innerHTML = `<b>${pl(n, 'book')} selected</b>` + x('look', 'Look up', can('edit')) + x('edit', 'Edit details', can('edit')) + x('save', 'Save into files', can('edit') && wr) + x('names', 'Rename folders', can('admin') && run) + x('shelf', 'Put on a shelf') + x('off', 'Take off this shelf', view.q.shelf && S.shelves.find(s => s.id === +view.q.shelf && s.own && !s.smart)) + x('send', 'Send to e-reader', can('download') && n <= 25) + x('copy', 'Clean copy', can('admin')) + x('read', 'Mark read') + x('unread', 'Mark unread') + x('move', `Move to ${view.q.kind === 'comic' ? 'Magazines' : 'Comics'}`, can('edit') && ['comic', 'magazine'].includes(view.q.kind)) + x('rm', 'Remove', can('remove')) + x('none', 'Clear');
   const who = () => { if (selAll) { const {n, ...f} = selAll; return {filter: f} } return {ids: [...sel]} };
   on('[data-x]', 'click', async e => {
     const x = e.target.dataset.x;
     if (x === 'none') { sel.clear(); selAll = null; $$('.bk input').forEach(i => i.checked = false); return selBar() }
     if (x === 'look') { await api('/api/run/metadata', {...who(), auto: 'fill', again: true}); toast('Looking them up. Corrections will wait in Fix-ups.'); poll() }
+    if (x === 'save') { await api('/api/run/save', who()); poll() }
+    if (x === 'names') return folderNames(who(), n);
+    if (x === 'shelf') return toShelf(who(), n);
+    if (x === 'off') { const r = await api('/api/shelves/' + view.q.shelf, {...who(), take: 1}); toast(`${pl(r.n, 'book')} taken off the shelf`); refresh() }
+    if (x === 'send') return sendTo(who(), pl(n, 'book'));
     if (x === 'rm' && await ask(`Remove ${pl(n, 'book')}?`, 'They leave Stackroom, and files move to the library’s trash folder only where you allowed file changes. History can undo this.', 'Remove', 1)) { const r = await api('/api/remove', who()); toast(`${pl(r.removed, 'book')} removed`, r.batch); refresh() }
     if (x === 'copy') { const p = await pickFolder(store.get('dest', '')); if (p) { store.set('dest', p); await api('/api/run/export', {...who(), dest: p}); poll() } }
     if (x === 'move') { const to = view.q.kind === 'comic' ? 'magazine' : 'comic', r = await api('/api/edit', {...who(), fields: {kind: to}}); toast(`${pl(r.changed, 'item')} moved to ${KIND[to][0]}`, r.batch); refresh() }
@@ -293,9 +274,9 @@ function selBar() {
     }
   }, b);
 }
-function ask(t, html, yes, bad) {
+function ask(t, html, yes, bad, ready) {
   const d = $('#ask'); d.innerHTML = `<h2>${t}</h2><div>${html}</div><div class="bar" style="margin:20px 0 0"><button class="btn ${bad ? 'bad' : 'go'}" data-y>${yes}</button><button class="btn" data-n>Cancel</button></div>`; d.showModal();
-  return new Promise(r => { const end = v => { d.onclose = null; d.close(); r(v) }; $('[data-y]', d).onclick = () => end(true); $('[data-n]', d).onclick = () => end(false); d.onclose = () => r(false) });
+  return new Promise(r => { const end = v => { d.onclose = null; d.close(); r(v) }; $('[data-y]', d).onclick = () => end(true); $('[data-n]', d).onclick = () => end(false); d.onclose = () => r(false); if (ready) ready(end) });
 }
 async function folderList(box, path, set) {
   let j; try { j = await api('/api/browse?path=' + encodeURIComponent(path || '')) } catch (e) { if (path) return folderList(box, '', set); throw e }
@@ -317,28 +298,35 @@ async function addLibrary() {
 async function openBook(id) {
   const d = $('#panel'); let b; try { b = await api('/api/book/' + id) } catch (e) { return toast(e.message) }
   const own = b.prov['*'] || 'File', lv = b.health ? 'bad' : b.match || (b.conf < 50 ? 'check' : ''), bt = b.health || LEVEL[lv] || 'Not looked up yet', isBook = ['ebook', 'audio'].includes(b.kind);
-  const fm = b.files.map(f => f.ext), read = fm.includes('epub') || fm.some(x => /^cb/.test(x)) || fm.includes('pdf'), play = !!b.listen;
+  const fm = b.files.map(f => f.ext), dl = can('download'), ed = can('edit'), conv = ed && S.convert && fm.some(x => ['epub', 'azw3', 'mobi', 'fb2', 'docx', 'pdf', 'txt', 'rtf', 'lit', 'azw', 'prc'].includes(x)), read = fm.includes('epub') || fm.some(x => /^cb/.test(x)) || fm.includes('pdf'), play = !!b.listen;
   const row = k => b[k] ? `<dt>${LABEL[k]}</dt><dd>${esc(b[k])}</dd><span class="from">${esc(b.prov[k] || own)}</span>` : '';
   d.innerHTML = `<button class="x" aria-label="Close">×</button><div class="in"><div class="top"><div>${cover(b, 1)}</div><div><h1>${esc(b.title)}</h1>${b.subtitle ? `<p style="font:italic 17px/1.4 var(--serif);margin:6px 0 0">${esc(b.subtitle)}</p>` : ''}
     <p style="margin:8px 0">${b.authors.map(a => `<a href="#/books?author=${encodeURIComponent(a)}&sort=series">${esc(a)}</a>`).join(', ') || (isBook ? '<em>No author</em>' : '')}${b.series ? `<br><a href="#/books?series=${encodeURIComponent(b.series)}&sort=series" class="soft">${place(b)}</a>` : ''}</p>
     <p><span class="badge ${lv || 'none'}">${esc(bt)}</span>${b.note && !b.health && !['verified', 'yours'].includes(b.match) ? ` <span class="soft small">${esc(b.note)}</span>` : ''}</p>
-    <div class="bar">${read ? `<button class="btn go" data-do="read">${b.pct >= .98 ? 'Read again' : b.pct > 0 ? 'Continue reading' : 'Read'}</button>` : ''}${play ? `<button class="btn go" data-do="play">${b.pct >= .98 ? 'Listen again' : b.pct > 0 ? 'Continue' : 'Listen'}</button>` : ''}<button class="btn" data-do="look">Look up online</button><button class="btn" data-do="edit">Edit</button><button class="btn" data-do="fav" aria-pressed="${!!b.fav}">${b.fav ? '★ Favourite' : '☆ Favourite'}</button></div></div></div>
+    <div class="bar">${read ? `<button class="btn go" data-do="read">${b.pct >= .98 ? 'Read again' : b.pct > 0 ? 'Continue reading' : 'Read'}</button>` : ''}${play ? `<button class="btn go" data-do="play">${b.pct >= .98 ? 'Listen again' : b.pct > 0 ? 'Continue' : 'Listen'}</button>` : ''}${ed ? '<button class="btn" data-do="look">Look up online</button><button class="btn" data-do="edit">Edit</button>' : ''}<button class="btn" data-do="shelf">Shelf</button>${dl && isBook && b.kind === 'ebook' ? '<button class="btn" data-do="send">Send to e-reader</button>' : ''}<button class="btn" data-do="fav" aria-pressed="${!!b.fav}">${b.fav ? '★ Favourite' : '☆ Favourite'}</button></div></div></div>
     <div class="filed"><span class="small soft">Filed as</span><br><b>${b.filed.split('/').map(esc).join('<i>/</i>')}</b></div><div id="work"></div>
     <div id="facts">${b.description ? `<p style="white-space:pre-line;font-family:var(--serif);font-size:16px;line-height:1.6">${esc(b.description)}</p>` : ''}
     <dl class="meta">${['title', 'subtitle', 'author', 'series', 'series_index', 'year', 'publisher', 'language', 'isbn', 'narrator', 'asin', 'tags'].map(row).join('')}${b.duration ? `<dt>Length</dt><dd>${dur(b.duration)}</dd><span class="from"></span>` : ''}${b.description ? `<dt>Description</dt><dd class="soft">Above</dd><span class="from">${esc(b.prov.description || own)}</span>` : ''}</dl>
-    <div class="sec"><h2>Files</h2><dl class="meta">${b.files.slice(0, 60).map(f => `<dt>${esc(f.ext.toUpperCase())}, ${size(f.size)}</dt><dd class="path">${esc(f.path)}</dd><span class="from" style="display:block"><a href="/file/${f.id}">Download</a></span>`).join('')}</dl>${b.files.length > 1 ? `<p style="margin-top:10px"><a class="btn" href="/api/book/${id}/zip">Download all as one zip</a></p>` : ''}</div>
+    <div class="sec"><h2>Files</h2><dl class="meta">${b.files.slice(0, 60).map(f => `<dt>${esc(f.ext.toUpperCase())}, ${size(f.size)}</dt><dd class="path">${esc(f.path)}</dd><span class="from" style="display:block">${dl ? `<a href="/file/${f.id}">Download</a>` : ''}</span>`).join('')}</dl>
+      <div class="bar" style="margin-top:12px">${ed && b.dirty && b.allow_changes && b.lib_kind !== 'calibre' ? '<button class="btn go" data-do="save">Save details into the files</button>' : ''}${conv || (ed && fm.includes('cbr')) ? '<button class="btn" data-do="conv">Convert</button>' : ''}${b.managed && can('upload') ? '<button class="btn" data-do="file">Add or replace a file</button>' : ''}${b.managed && can('admin') ? '<button class="btn" data-do="names">Rename its folder</button>' : ''}</div>${dl && b.files.length > 1 ? `<p style="margin-top:10px"><a class="btn" href="/api/book/${id}/zip">Download all as one zip</a></p>` : ''}</div>
     ${b.more.length ? `<div class="sec"><h2>More in ${esc(b.series)}</h2><div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(96px,1fr))">${b.more.slice(0, 18).map(card).join('')}</div></div>` : ''}
-    <div class="sec"><button class="btn" data-do="mark">Mark as ${b.pct >= .98 ? 'unread' : 'read'}</button> <button class="btn bad" data-do="rm">Remove this book</button></div></div></div>`;
+    <div class="sec"><button class="btn" data-do="mark">Mark as ${b.pct >= .98 ? 'unread' : 'read'}</button> ${can('remove') ? '<button class="btn bad" data-do="rm">Remove this book</button>' : ''}</div></div></div>`;
   if (!d.open) d.showModal(); d.scrollTop = 0;
   $('.x', d).onclick = () => d.close(); d.onclick = e => { if (e.target === d || e.target.closest('a[href^="#"]')) d.close() };
   const again = async () => { await openBook(id); refresh() };
   on('[data-do]', 'click', async e => {
     const x = e.currentTarget.dataset.do;
-    if (x === 'read') return fm.includes('epub') ? readEpub(b) : fm.some(f => /^cb/.test(f)) ? readComic(b) : window.open(`/file/${b.files.find(f => f.ext === 'pdf').id}?view=1`);
+    if (x === 'read') return fm.includes('epub') ? readEpub(b) : fm.some(f => /^cb/.test(f)) ? readComic(b) : window.open(`/view/${b.files.find(f => f.ext === 'pdf').id}`);
     if (x === 'play') return playAudio(b);
-    if (x === 'fav') { await api('/api/edit', {ids: [id], fields: {fav: b.fav ? 0 : 1}}); return again() }
+    if (x === 'fav') { await api('/api/fav', {ids: [id], on: !b.fav}); return again() }
     if (x === 'rm') { if (await ask(`Remove ${esc(b.title)}?`, b.allow_changes ? 'Its files move to the library’s trash folder. You can undo this.' : 'It leaves Stackroom. The files stay where they are. You can undo this.', 'Remove', 1)) { const r = await api('/api/remove', {ids: [id]}); d.close(); toast('Removed', r.batch); refresh() } return }
     if (x === 'mark') { await api('/api/mark', {ids: [id], read: !(b.pct >= .98)}); return again() }
+    if (x === 'shelf') return toShelf({ids: [id]}, 1);
+    if (x === 'send') return sendTo({ids: [id]}, esc(b.title));
+    if (x === 'save') { await api('/api/run/save', {ids: [id]}); d.close(); return poll() }
+    if (x === 'names') { d.close(); return folderNames({ids: [id]}, 1) }
+    if (x === 'file') return addFile(b, again);
+    if (x === 'conv') return convertBook(b, fm);
     if (x === 'edit') return editBook(b, again);
     if (x === 'look') return lookBook(b, again);
   }, d);
@@ -386,7 +374,8 @@ const save = (id, pos, pct) => { clearTimeout(save.t); save.t = setTimeout(() =>
 const posOf = b => { try { return JSON.parse(b.pos) || {} } catch { return {} } };
 async function readEpub(b) {
   const e = await api(`/api/book/${b.id}/epub`), total = e.sizes.reduce((a, c) => a + c, 0) || 1;
-  let {c = 0, f = 0} = posOf(b), set = store.get('epub', {size: 19, theme: 'paper'}), pg = 0, pages = 1, last = false;
+  let {c = 0, f = 0, pct} = posOf(b), set = store.get('epub', {size: 19, theme: 'paper'}), pg = 0, pages = 1, last = false;
+  if (pct > 0 && !c && !f) { let w = pct * total; while (c < e.sizes.length - 1 && w > e.sizes[c]) w -= e.sizes[c++]; f = Math.min(1, w / (e.sizes[c] || 1)) }      // a place that came from KOReader
   const {r, stage, foot, keys} = shell(b, `${e.toc.length ? `<select aria-label="Chapter"><option value="">Contents</option>${e.toc.map(t => `<option value="${t.i}">${esc(t.t)}</option>`).join('')}</select>` : ''}<button data-m aria-label="Smaller text">A−</button><button data-p aria-label="Larger text">A+</button><button data-t>Page colour</button>`);
   stage.innerHTML = '<iframe sandbox="allow-same-origin" title="Book page"></iframe>'; foot.innerHTML = '<button class="link" data-b>Previous page</button><span style="flex:1;text-align:center"></span><button class="link" data-n>Next page</button>';
   const fr = $('iframe', stage), doc = () => fr.contentDocument;
@@ -428,17 +417,24 @@ async function readComic(b) {
 }
 function playAudio(b) {
   const fl = b.files.filter(f => /^(mp3|m4b|m4a|mp4|flac|ogg|oga|opus|aac|wav|wma|mka|aiff?)$/.test(f.ext)); let {i = 0, t = 0} = posOf(b), off = 0, conv = false; if (i >= fl.length) i = t = 0;
-  const {r, stage, keys, bye} = shell(b, `<select aria-label="Speed">${[.8, 1, 1.15, 1.25, 1.5, 1.75, 2].map(s => `<option value="${s}"${s === store.get('speed', 1) ? ' selected' : ''}>${s}×</option>`).join('')}</select>`); const tot = fl.reduce((a, f) => a + f.size, 0) || 1;
-  stage.innerHTML = `<div class="audio">${cover({...b, kind: 'audio'}, 1)}<h2>${esc(b.title)}</h2><p class="soft" style="margin:0 auto 12px">${esc(b.author)}${b.narrator ? ', read by ' + esc(b.narrator) : ''}</p><audio controls></audio><p class="soft small num" data-pos hidden style="margin:6px auto 0"></p><div class="bar" style="justify-content:center;margin-top:12px"><button class="btn" data-j="-30">Back 30 s</button><button class="btn" data-j="30">Forward 30 s</button></div>${fl.length > 1 ? `<ol>${fl.map((f, n) => `<li><button data-f="${n}">${esc(f.name)}</button></li>`).join('')}</ol>` : ''}</div>`;
+  const {r, stage, keys, bye} = shell(b, `<select aria-label="Speed">${[.8, 1, 1.15, 1.25, 1.5, 1.75, 2].map(s => `<option value="${s}"${s === store.get('speed', 1) ? ' selected' : ''}>${s}×</option>`).join('')}</select><select aria-label="Sleep timer" data-z><option value="0">Sleep timer off</option><option value="15">Stop in 15 min</option><option value="30">Stop in 30 min</option><option value="45">Stop in 45 min</option><option value="60">Stop in 1 hour</option><option value="end">At the end of the chapter</option></select>`); const tot = fl.reduce((a, f) => a + f.size, 0) || 1;
+  stage.innerHTML = `<div class="audio">${cover({...b, kind: 'audio'}, 1)}<h2>${esc(b.title)}</h2><p class="soft" style="margin:0 auto 12px">${esc(b.author)}${b.narrator ? ', read by ' + esc(b.narrator) : ''}</p><audio controls></audio><p class="soft small num" data-pos hidden style="margin:6px auto 0"></p><div class="bar" style="justify-content:center;margin-top:12px"><button class="btn" data-j="-30">Back 30 s</button><button class="btn" data-j="30">Forward 30 s</button></div>${fl.length > 1 ? `<ol>${fl.map((f, n) => `<li><button data-f="${n}">${esc(f.name)}</button></li>`).join('')}</ol>` : ''}<div data-ch></div></div>`;
+  let ch = [], nap = 0, napAt = null;
   const a = $('audio', stage), at = () => off + (a.currentTime || 0), clock = s => `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
   // formats the browser can't play are converted on the way by Stackroom; those streams start at the wanted second
-  const load = (n, from, play, convert) => { i = n; const f = fl[i]; conv = !!convert || /^(wma|mka|aiff?)$/.test(f.ext); off = conv ? from || 0 : 0; a.src = conv ? `/listen/${f.id}?t=${off}` : `/file/${f.id}?view=1`; $('[data-pos]', stage).hidden = !conv;
+  const load = (n, from, play, convert) => { i = n; const f = fl[i]; conv = !!convert || /^(wma|mka|aiff?)$/.test(f.ext); off = conv ? from || 0 : 0; a.src = conv ? `/listen/${f.id}?t=${off}` : `/view/${f.id}`; $('[data-pos]', stage).hidden = !conv;
     a.onloadedmetadata = () => { if (!conv) a.currentTime = from || 0; a.playbackRate = +$('select', r).value; if (play) a.play().catch(() => {}) };
     a.onerror = () => { if (!conv) load(i, at() || from, play, true); else toast(r.hidden ? '' : 'That file can’t be played here. It may be damaged or copy-protected.') };
-    $$('li', stage).forEach((l, x) => l.classList.toggle('on', x === i)) };
+    $$('ol:not([data-ch] ol) li', stage).forEach((l, x) => l.classList.toggle('on', x === i)) };
   const len = () => conv ? (b.duration || 0) * fl[i].size / tot : a.duration;
   const keep = () => { const d = len(); save(b.id, {i, t: at()}, (fl.slice(0, i).reduce((s, f) => s + f.size, 0) + fl[i].size * (d > 0 ? Math.min(1, at() / d) : 0)) / tot) };
-  let lastT = 0; a.ontimeupdate = () => { if (conv) $('[data-pos]', stage).textContent = `At ${clock(at())}`; if (Date.now() - lastT > 5000) { lastT = Date.now(); keep() } }; a.onpause = keep; a.onended = () => { if (i + 1 < fl.length) load(i + 1, 0, 1) };
+  const nowCh = () => { let k = -1; ch.forEach((c, x) => { if (at() + .3 >= c.s) k = x }); return k };
+  const drawCh = (src) => { const box = $('[data-ch]', stage); box.innerHTML = ch.length ? `<h3 style="margin:18px 0 4px;text-align:left">Chapters</h3><ol>${ch.map((c, x) => `<li><button data-c="${x}">${esc(c.t)} <span class="soft num small">${clock(c.s)}</span></button></li>`).join('')}</ol>` : fl.length === 1 && b.asin && can('edit') && src !== undefined ? '<button class="btn" data-fc style="margin-top:14px">Find the chapters</button>' : '';
+    $$('[data-c]', box).forEach(x => x.onclick = () => { const to = ch[x.dataset.c].s; if (conv) load(i, to, 1, 1); else { a.currentTime = to; a.play().catch(() => {}) } }); if ($('[data-fc]', box)) on('[data-fc]', 'click', async () => { ch = (await api(`/api/book/${b.id}/chapters`, {})).chapters; drawCh() }, box) };
+  if (fl.length === 1) api(`/api/book/${b.id}/chapters`).then(x => { ch = x.chapters; if (closeReader) drawCh(x.source) }).catch(() => {});
+  $('[data-z]', r).onchange = e => { const v = e.target.value; nap = v === 'end' ? -1 : +v ? Date.now() + v * 60000 : 0; napAt = nowCh() };
+  const doze = () => { const over = nap > 0 ? Date.now() > nap : nap < 0 && ch.length && nowCh() !== napAt; if (over) { nap = 0; $('[data-z]', r).value = '0'; a.pause(); toast('Sleep timer: paused') } };
+  let lastC = -1, lastT = 0; a.ontimeupdate = () => { doze(); const k = nowCh(); if (k !== lastC) { lastC = k; $$('[data-ch] li', stage).forEach((l, x) => l.classList.toggle('on', x === k)) } if (conv) $('[data-pos]', stage).textContent = `At ${clock(at())}`; if (Date.now() - lastT > 5000) { lastT = Date.now(); keep() } }; a.onpause = keep; a.onended = () => { if (nap < 0) { nap = 0; $('[data-z]', r).value = '0'; return } if (i + 1 < fl.length) load(i + 1, 0, 1) };
   $$('[data-j]', stage).forEach(x => x.onclick = () => { const to = Math.max(0, at() + +x.dataset.j); if (conv) load(i, to, 1, 1); else a.currentTime = to }); $$('[data-f]', stage).forEach(x => x.onclick = () => load(+x.dataset.f, 0, 1)); $('select', r).onchange = e => { a.playbackRate = +e.target.value; store.set('speed', +e.target.value) };
   closeReader = () => { a.onerror = null; a.pause(); keep(); a.removeAttribute('src'); a.load(); bye() }; keys(e => { if (e.key === 'Escape') closeReader() }); load(i, t, 1);
 }
@@ -446,13 +442,13 @@ function playAudio(b) {
 /* ---------- running jobs ---------- */
 let polling, seen = store.get('seen', 0);
 async function poll() {
-  clearTimeout(polling); let js; try { js = await api('/api/jobs') } catch { return polling = setTimeout(poll, 10000) }
+  clearTimeout(polling); if (!can('edit', 'upload', 'remove')) return; let js; try { js = await api('/api/jobs') } catch { return polling = setTimeout(poll, 10000) }
   const run = js.find(j => j.state === 'running') || js.find(j => j.state === 'waiting'), bar = $('#jobbar'); if (!bar) return; bar.hidden = !run;
   if (run) { const p = run.total ? run.done / run.total * 100 : 3, eta = run.eta > 90 ? `, about ${dur(run.eta)} left` : ''; bar.innerHTML = `<b>${esc(run.name)}</b><div class="m" title="${esc(run.msg)}">${esc(run.msg)}</div><div class="trk"><i style="width:${p}%"></i></div><div style="display:flex;justify-content:space-between"><span class="num">${run.total ? `${N(run.done)} of ${N(run.total)}${eta}` : ''}</span><button class="link">Stop</button></div>`; $('button', bar).onclick = () => api(`/api/jobs/${run.id}/stop`, {}).then(() => toast('Stopping after this book')) }
   const fin = js.filter(j => ['done', 'failed', 'stopped'].includes(j.state)), top = Math.max(0, ...fin.map(j => j.id));
   if (top < seen && !run) seen = 0;
-  if (top > seen) { const j = fin.find(j => j.id === top); if (poll.on) { toast(`${j.name}: ${j.msg}`); if (!$('#panel').open && $('#reader').hidden && !$('#ask').open && !document.activeElement?.matches('input,textarea')) refresh(); else summary() } seen = top; store.set('seen', seen) }
+  if (top > seen) { const j = fin.find(j => j.id === top), cw = convertBook.wait; if (cw && j.name === `Convert ${cw.title}`) { convertBook.wait = null; if (j.state === 'done') location.href = `/converted/${cw.id}.${cw.to}` } if (poll.on) { toast(`${j.name}: ${j.msg}`); if (!$('#panel').open && $('#reader').hidden && !$('#ask').open && !document.activeElement?.matches('input,textarea')) refresh(); else summary() } seen = top; store.set('seen', seen) }
   poll.on = true; polling = setTimeout(poll, run ? 1200 : 15000);
 }
 addEventListener('hashchange', () => { if ($('#reader').hidden) { if ($('#panel').open) $('#panel').close(); if (VIEWS.focus == null) scrollTo(0, 0); route() } });
-route().then(poll);
+
