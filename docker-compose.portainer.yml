@@ -1,0 +1,21 @@
+# Portainer stack: paste this into Stacks > Add stack > Web editor.
+# Uses the image GitHub builds, so Portainer doesn't need the source code.
+# Change the lines marked CHANGE ME, then deploy. Always use full paths here.
+services:
+  stackroom:
+    image: ghcr.io/gmwestrup/stackroom:latest
+    container_name: stackroom
+    ports:
+      - "8790:8790"
+    environment:
+      TZ: America/New_York
+      # STACKROOM_PASSWORD: choose-one
+    volumes:
+      # CHANGE ME: a folder for the database, covers and tokens. Create it first.
+      - /path/to/docker/stackroom/config:/config
+      # CHANGE ME: your books. A path that doesn't exist shows up as an empty folder.
+      - /path/to/Calibre-Library:/books/calibre:ro
+      - /path/to/audiobooks:/books/audiobooks:ro
+      # - /path/to/comics:/books/comics:ro
+      # - /path/to/clean-copy:/clean
+    restart: unless-stopped

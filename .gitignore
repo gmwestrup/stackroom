@@ -1,0 +1,20 @@
+# Your library database, covers and saved tokens: never commit these
+config/
+/data/
+*.db
+*.db-wal
+*.db-shm
+.stackroom-trash/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

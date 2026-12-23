@@ -1,0 +1,356 @@
+"""Stackroom - the library database (SQLite, built for 100,000+ books)."""
+import contextlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+
+from library_db import DecisionsDB, author_key, strip_diacritics
+from names import normalize_author, author_sort, title_sort
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS libraries(
+  id INTEGER PRIMARY KEY, name TEXT, path TEXT UNIQUE, kind TEXT,
+  allow_changes INT DEFAULT 0, last_scan REAL);
+CREATE TABLE IF NOT EXISTS books(
+  id INTEGER PRIMARY KEY, lib_id INT, src_key TEXT, kind TEXT, status TEXT DEFAULT 'ok',
+  merged_into INT, title TEXT, title_sort TEXT, author TEXT, author_sort TEXT,
+  series TEXT, series_index TEXT, series_num REAL, year TEXT, publisher TEXT, language TEXT,
+  isbn TEXT, asin TEXT, narrator TEXT, description TEXT, tags TEXT, subtitle TEXT DEFAULT '', duration REAL DEFAULT 0,
+  size INT DEFAULT 0, formats TEXT, cover_src TEXT, cover_v INT DEFAULT 0, health TEXT,
+  added REAL, edits TEXT, rating INT DEFAULT 0, fav INT DEFAULT 0, seen INT DEFAULT 0,
+  match TEXT DEFAULT '', match_ts REAL DEFAULT 0, prov TEXT, conf INT DEFAULT 0, note TEXT,
+  UNIQUE(lib_id, src_key));
+CREATE INDEX IF NOT EXISTS b_title ON books(status, title_sort);
+CREATE INDEX IF NOT EXISTS b_author ON books(status, author_sort, series, series_num);
+CREATE INDEX IF NOT EXISTS b_added ON books(status, added);
+CREATE INDEX IF NOT EXISTS b_kind_t ON books(status, kind, title_sort);
+CREATE INDEX IF NOT EXISTS b_kind_a ON books(status, kind, author_sort, series, series_num);
+CREATE INDEX IF NOT EXISTS b_kind_n ON books(status, kind, added);
+CREATE INDEX IF NOT EXISTS b_series ON books(series, series_num);
+CREATE INDEX IF NOT EXISTS b_match ON books(status, match, id);
+CREATE INDEX IF NOT EXISTS b_merged ON books(merged_into) WHERE merged_into IS NOT NULL;
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY, book_id INT, path TEXT, ext TEXT, size INT, pos INT);
+CREATE INDEX IF NOT EXISTS f_book ON files(book_id);
+CREATE INDEX IF NOT EXISTS f_size ON files(size);
+CREATE TABLE IF NOT EXISTS authors(id INTEGER PRIMARY KEY, name TEXT UNIQUE, sort TEXT);
+CREATE TABLE IF NOT EXISTS book_authors(book_id INT, author_id INT, pos INT, PRIMARY KEY(book_id, author_id));
+CREATE INDEX IF NOT EXISTS ba_author ON book_authors(author_id);
+CREATE TABLE IF NOT EXISTS chunks(lib_id INT, name TEXT, sig TEXT, PRIMARY KEY(lib_id, name));
+CREATE TABLE IF NOT EXISTS batches(
+  id INTEGER PRIMARY KEY, ts REAL, label TEXT, meta TEXT, undone INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS changes(
+  id INTEGER PRIMARY KEY, batch_id INT, book_id INT, before TEXT, after TEXT);
+CREATE INDEX IF NOT EXISTS c_batch ON changes(batch_id);
+CREATE INDEX IF NOT EXISTS c_book ON changes(book_id);
+CREATE TABLE IF NOT EXISTS suggestions(
+  id INTEGER PRIMARY KEY, book_id INT, kind TEXT, proposal TEXT, reason TEXT, score REAL,
+  source TEXT, cover_url TEXT, status TEXT DEFAULT 'pending', UNIQUE(book_id, kind, proposal));
+CREATE INDEX IF NOT EXISTS s_status ON suggestions(status, kind, score);
+CREATE TABLE IF NOT EXISTS dupe_groups(
+  id INTEGER PRIMARY KEY, key TEXT, kind TEXT, reason TEXT, detail TEXT, ids TEXT, keep INT,
+  merge INT DEFAULT 0, sure INT DEFAULT 0, status TEXT DEFAULT 'open');
+CREATE TABLE IF NOT EXISTS progress(book_id INTEGER PRIMARY KEY, pos TEXT, pct REAL, ts REAL);
+CREATE TABLE IF NOT EXISTS abs_links(
+  book_id INTEGER PRIMARY KEY, item_id TEXT, diff TEXT, differs INT, ts REAL);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+  title, author, series, extra, tokenize="unicode61 remove_diacritics 2", prefix='2 3');
+"""
+
+EDITABLE = ("title", "subtitle", "author", "series", "series_index", "year", "publisher", "language",
+            "isbn", "asin", "narrator", "description", "tags")
+
+
+def split_authors(s):
+    return [a.strip() for a in re.split(r"\s+&\s+", s or "") if a.strip()]
+
+
+def series_num(v):
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(v or ""))
+    return float(m.group(1)) if m else None
+
+
+LANG = {"en": "English", "fr": "French", "de": "German", "es": "Spanish", "it": "Italian", "nl": "Dutch", "pt": "Portuguese",
+        "ru": "Russian", "ja": "Japanese", "zh": "Chinese", "sv": "Swedish", "da": "Danish", "no": "Norwegian", "fi": "Finnish",
+        "pl": "Polish", "la": "Latin", "el": "Greek", "cs": "Czech", "hu": "Hungarian", "tr": "Turkish", "ko": "Korean",
+        "eng": "English", "fra": "French", "fre": "French", "deu": "German", "ger": "German", "spa": "Spanish", "ita": "Italian",
+        "nld": "Dutch", "dut": "Dutch", "por": "Portuguese", "rus": "Russian", "jpn": "Japanese", "zho": "Chinese",
+        "chi": "Chinese", "swe": "Swedish", "dan": "Danish", "nor": "Norwegian", "fin": "Finnish", "pol": "Polish",
+        "lat": "Latin", "ell": "Greek", "ces": "Czech", "hun": "Hungarian", "tur": "Turkish", "kor": "Korean", "und": ""}
+
+
+def language(v):
+    """'en', 'en-US' and 'eng' are all English."""
+    out = []
+    for p in re.split(r"\s*[,;]\s*", str(v or "")):
+        k = p.lower().replace("_", "-")
+        n = LANG.get(k, LANG.get(k.split("-")[0], p.title() if len(p) > 3 else p))
+        if n and n not in out:
+            out.append(n)
+    return ", ".join(out)
+
+
+def fmt_index(v):
+    """1.0 -> '1', 1.5 -> '1.5', '5-8' stays."""
+    s = str(v if v is not None else "").strip()
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        f = float(s)
+        return str(int(f)) if f == int(f) else f"{f:g}"
+    return s
+
+
+class Store:
+    def __init__(self, data_dir):
+        self.data = data_dir
+        os.makedirs(data_dir, exist_ok=True)
+        self.path = os.path.join(data_dir, "stackroom.db")
+        self.lock = threading.RLock()            # one writer at a time
+        self.local = threading.local()
+        self.w = self._open()
+        self.w.execute("PRAGMA journal_mode=WAL")
+        have = {r[1] for r in self.w.execute("PRAGMA table_info(books)")}
+        if have and "subtitle" not in have:                      # database from Stackroom 1.0
+            self.w.execute("ALTER TABLE books ADD COLUMN subtitle TEXT DEFAULT ''")
+        self.w.executescript(SCHEMA)
+        self.w.commit()
+        self.decisions = DecisionsDB(os.path.join(data_dir, "decisions.db"))
+        self._aliases = None
+
+    def _open(self):
+        c = sqlite3.connect(self.path, check_same_thread=False, timeout=60)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA cache_size=-65536")
+        c.execute("PRAGMA temp_store=MEMORY")
+        return c
+
+    def backup(self, keep=3):
+        """One safety copy a day, the newest three kept."""
+        d = os.path.join(self.data, "backups")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, time.strftime("stackroom-%Y-%m-%d.db"))
+        if not os.path.exists(p):
+            out = sqlite3.connect(p + ".part")
+            with out:
+                self.r.backup(out)
+            out.close()
+            os.replace(p + ".part", p)
+            for old in sorted(f for f in os.listdir(d) if f.endswith(".db"))[:-keep]:
+                os.remove(os.path.join(d, old))
+
+    # -- reading ------------------------------------------------------------
+    @property
+    def r(self):
+        if not hasattr(self.local, "c"):
+            self.local.c = self._open()
+        return self.local.c
+
+    def all(self, sql, args=()):
+        return self.r.execute(sql, args).fetchall()
+
+    def one(self, sql, args=()):
+        return self.r.execute(sql, args).fetchone()
+
+    def val(self, sql, args=()):
+        row = self.one(sql, args)
+        return row[0] if row else None
+
+    @contextlib.contextmanager
+    def tx(self):
+        with self.lock:
+            try:
+                yield self.w
+                self.w.commit()
+            except BaseException:
+                self.w.rollback()
+                raise
+
+    def setting(self, k, default=""):
+        v = self.val("SELECT v FROM settings WHERE k=?", (k,))
+        return default if v is None else v
+
+    def set_setting(self, k, v):
+        with self.tx() as c:
+            c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+
+    # -- authors ------------------------------------------------------------
+    def aliases(self):
+        if self._aliases is None:
+            self._aliases = self.decisions.all_aliases()
+        return self._aliases
+
+    def canon_authors(self, s):
+        out = []
+        for a in split_authors(s):
+            a = normalize_author(a)
+            a = self.aliases().get(author_key(a), a)
+            for x in split_authors(a):           # an alias can also split a glued name
+                if x not in out:
+                    out.append(x)
+        return " & ".join(out)
+
+    # -- the one place a book row is written ----------------------------------
+    def _derived(self, d):
+        if "title" in d:
+            d["title_sort"] = title_sort(d["title"])
+        if "author" in d:
+            au = split_authors(d["author"])
+            d["author_sort"] = " & ".join(author_sort(a) for a in au).lower() or "~"
+        if "series_index" in d:
+            d["series_index"] = fmt_index(d["series_index"])
+            d["series_num"] = series_num(d["series_index"])
+        return d
+
+    def _index(self, c, bid, fresh=False):
+        b = c.execute("SELECT title,subtitle,author,series,narrator,tags,isbn,asin,publisher FROM books WHERE id=?",
+                      (bid,)).fetchone()
+        if not fresh:
+            c.execute("DELETE FROM fts WHERE rowid=?", (bid,))
+            c.execute("DELETE FROM book_authors WHERE book_id=?", (bid,))
+        c.execute("INSERT INTO fts(rowid,title,author,series,extra) VALUES(?,?,?,?,?)",
+                  (bid, b["title"], b["author"], b["series"],
+                   " ".join(filter(None, (b["subtitle"], b["narrator"], b["tags"], b["isbn"], b["asin"], b["publisher"])))))
+        for i, a in enumerate(split_authors(b["author"])):
+            c.execute("INSERT OR IGNORE INTO authors(name,sort) VALUES(?,?)",
+                      (a, strip_diacritics(author_sort(a)).lower()))
+            aid = c.execute("SELECT id FROM authors WHERE name=?", (a,)).fetchone()[0]
+            c.execute("INSERT OR IGNORE INTO book_authors VALUES(?,?,?)", (bid, aid, i))
+
+    def upsert(self, c, lib_id, src_key, kind, fields, files, stamp, cover_src="", health="", added=None, duration=0,
+               conf=70, note="", origin="File"):
+        """Insert or refresh a scanned book. Anything you edited is left alone."""
+        fields = {k: (str(v).strip() if v is not None else "") for k, v in fields.items() if k in EDITABLE}
+        fields["title"] = fields.get("title") or "Untitled"
+        fields["author"] = self.canon_authors(fields.get("author"))
+        fields["language"] = language(fields.get("language"))
+        if not fields.get("series"):
+            fields["series_index"] = ""
+        if not fields["author"] and kind in ("ebook", "audio"):
+            conf, note = min(conf, 10), note or "No author found"
+        extra = {"kind": kind, "cover_src": cover_src, "health": health, "seen": stamp, "conf": conf, "note": note,
+                 "size": sum(f[1] for f in files),
+                 "formats": ",".join(sorted({os.path.splitext(f[0])[1].lower().lstrip(".") for f in files}))}
+        row = c.execute("SELECT * FROM books WHERE lib_id=? AND src_key=?", (lib_id, src_key)).fetchone()
+        if row:
+            bid = row["id"]
+            edits = json.loads(row["edits"] or "{}")
+            # what the source says is remembered under an edited field, never applied over it
+            new = {k: v for k, v in fields.items() if k not in edits}
+            self._derived(new)
+            text_same = all((row[k] or "") == (v or "") for k, v in new.items() if k in EDITABLE)
+            new.update(extra)
+            if row["status"] == "missing":
+                new["status"] = "ok"
+            if row["match"] in ("verified", "yours"):
+                new["conf"], new["note"] = row["conf"], row["note"]
+            c.execute(f"UPDATE books SET {','.join(k + '=?' for k in new)} WHERE id=?", (*new.values(), bid))
+            c.execute("DELETE FROM files WHERE book_id=?", (bid,))
+        else:
+            text_same = False
+            new = self._derived(dict(fields))
+            new.update(extra, lib_id=lib_id, src_key=src_key, added=added or time.time(), edits="{}",
+                       prov=json.dumps({"*": origin}))
+            cur = c.execute(f"INSERT INTO books({','.join(new)}) VALUES({','.join('?' * len(new))})",
+                            tuple(new.values()))
+            bid = cur.lastrowid
+        if duration:
+            c.execute("UPDATE books SET duration=? WHERE id=?", (duration, bid))
+        c.executemany("INSERT INTO files(book_id,path,ext,size,pos) VALUES(?,?,?,?,?)",
+                      [(bid, p, os.path.splitext(p)[1].lower(), s, i) for i, (p, s) in enumerate(files)])
+        if not text_same:
+            self._index(c, bid, fresh=row is None)
+        return bid
+
+    # -- changes you make (all undoable) --------------------------------------
+    def new_batch(self, c, label, **meta):
+        return c.execute("INSERT INTO batches(ts,label,meta) VALUES(?,?,?)",
+                         (time.time(), label, json.dumps(meta))).lastrowid
+
+    def edit(self, c, batch, bid, new, source="You"):
+        """Change fields of one book; remembered as yours so a rescan keeps it."""
+        row = c.execute("SELECT * FROM books WHERE id=?", (bid,)).fetchone()
+        if not row:
+            return False
+        text = {k: ("" if v is None else str(v).strip()) for k, v in new.items() if k in EDITABLE}
+        if "author" in text:
+            text["author"] = " & ".join(dict.fromkeys(normalize_author(a) for a in split_authors(text["author"])))
+        if "series_index" in text:
+            text["series_index"] = fmt_index(text["series_index"])
+        if "language" in text:
+            text["language"] = language(text["language"])
+        if text.get("title") == "":
+            text.pop("title")
+        other = {k: new[k] for k in ("status", "merged_into", "rating", "fav", "cover_v", "match", "match_ts", "conf",
+                                       "note") if k in new}
+        diff = {k: v for k, v in {**text, **other}.items() if (row[k] if row[k] is not None else "") != v}
+        if not diff:
+            return False
+        edits = json.loads(row["edits"] or "{}")
+        before = {k: row[k] for k in diff}
+        before["_edits"], before["prov"] = row["edits"], row["prov"]
+        prov = json.loads(row["prov"] or "{}")
+        for k in diff:
+            if k in EDITABLE:
+                edits[k] = 1
+                prov[k] = source.get(k, "") if isinstance(source, dict) else source
+        c.execute("INSERT INTO changes(batch_id,book_id,before,after) VALUES(?,?,?,?)",
+                  (batch, bid, json.dumps(before), json.dumps(diff)))
+        self._write(c, bid, {**diff, "edits": json.dumps(edits), "prov": json.dumps(prov)})
+        return True
+
+    def _write(self, c, bid, vals):
+        vals = self._derived(dict(vals))
+        c.execute(f"UPDATE books SET {','.join(k + '=?' for k in vals)} WHERE id=?", (*vals.values(), bid))
+        if any(k in EDITABLE for k in vals):
+            self._index(c, bid)
+
+    def undo(self, batch_id):
+        import shutil
+        with self.tx() as c:
+            b = c.execute("SELECT * FROM batches WHERE id=? AND undone=0", (batch_id,)).fetchone()
+            if not b:
+                return "Already undone."
+            later = c.execute("""SELECT b.label FROM changes x JOIN changes y ON y.book_id=x.book_id AND y.id>x.id
+                JOIN batches b ON b.id=y.batch_id WHERE x.batch_id=? AND y.batch_id<>? AND b.undone=0
+                LIMIT 1""", (batch_id, batch_id)).fetchone()
+            if later:
+                return f"A later change touched the same books. Undo \u201c{later[0]}\u201d first."
+            meta = json.loads(b["meta"] or "{}")
+            if meta.get("abs"):
+                import shelfserver
+                try:
+                    shelfserver.put_back(self, meta["abs"])
+                except ValueError as e:
+                    return str(e)
+                c.executemany("UPDATE abs_links SET differs=1 WHERE book_id=?", [(r[1],) for r in meta["abs"]])
+            moves = meta.get("moves", [])
+            clash = next((m for m in moves if os.path.exists(m[0]) or not os.path.exists(m[1])), None)
+            if clash:
+                return f"Can't put {clash[0]} back: it is already there, or its copy is gone from the trash."
+            for src, dst in moves:
+                os.makedirs(os.path.dirname(src), exist_ok=True)
+                shutil.move(dst, src)
+            for k in meta.get("aliases", []):
+                self.decisions._exec("DELETE FROM aliases WHERE variant_key=?", (k,), commit=True)
+            for k, v in meta.get("old_aliases", {}).items():
+                self.decisions.add_alias(k, v)
+            self._aliases = None
+            for ch in c.execute("SELECT * FROM changes WHERE batch_id=? ORDER BY id DESC", (batch_id,)).fetchall():
+                old = json.loads(ch["before"])
+                old["edits"] = old.pop("_edits")
+                self._write(c, ch["book_id"], old)
+            for sid in meta.get("suggestions", []):
+                c.execute("UPDATE suggestions SET status='pending' WHERE id=?", (sid,))
+            for gid in meta.get("groups", []):
+                c.execute("UPDATE dupe_groups SET status='open' WHERE id=?", (gid,))
+            c.execute("UPDATE batches SET undone=1 WHERE id=?", (batch_id,))
+        return ""
+
+    def files(self, bid):
+        """A book's files, including formats merged into it."""
+        return self.all("""SELECT f.* FROM files f JOIN books b ON b.id=f.book_id
+            WHERE b.id=? OR (b.merged_into=? AND b.status='merged') ORDER BY b.id<>?, f.pos""", (bid, bid, bid))
