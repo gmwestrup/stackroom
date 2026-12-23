@@ -39,7 +39,7 @@ APP_NAME = "Shelf Sweeper"
 APP_VERSION = "3.8"
 
 EBOOK_EXT = {".epub", ".mobi", ".azw", ".azw3", ".kfx", ".pdf", ".fb2", ".djvu", ".lit", ".cbz", ".cbr"}
-AUDIO_EXT = {".mp3", ".m4b", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma", ".wav"}
+AUDIO_EXT = {".mp3", ".m4b", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma", ".wav", ".mp4", ".oga", ".mka", ".aiff", ".aif"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 NON_BOOK_DIR = re.compile(
     r"\b(canva|templates?|fonts?|plr|mockups?|prompts?|midjourney|chatgpt|courses?|tutorials?|stock\s*photos?|"

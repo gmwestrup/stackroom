@@ -31,13 +31,34 @@ class Cancelled(Exception):
     pass
 
 
+def guess_kind(path):
+    """What is in this folder? Looks at names only, and stops after enough of them."""
+    if os.path.isfile(os.path.join(path, "metadata.db")):
+        return "calibre"
+    n, t = {"audio": 0, "comic": 0, "ebook": 0, "pdf": 0}, time.time()
+    for d, dirs, names in os.walk(path):
+        dirs[:] = [x for x in dirs if not skip_dir(x)]
+        for f in names:
+            e = os.path.splitext(f)[1].lower()
+            k = "audio" if e in core.AUDIO_EXTS else "comic" if e in COMIC_EXTS else "pdf" if e == ".pdf" else "ebook" if e in core.EBOOK_EXTS else ""
+            if k:
+                n[k] += 1
+        if sum(n.values()) > 4000 or time.time() - t > 8:
+            break
+    if n["comic"] and not n["audio"] and not n["ebook"]:
+        return "comics"
+    if n["pdf"] and not (n["audio"] or n["ebook"] or n["comic"]) and re.search(r"magazine|comic", os.path.basename(path), re.I):
+        return "comics"
+    return "mixed"
+
+
 def scan(store, lib, job, full=False):
     if not os.path.isdir(lib["path"]):
         raise RuntimeError(f"Can't find the folder {lib['path']}. Is the drive connected?")
     stamp = int(time.time())
     before = store.val("SELECT COUNT(*) FROM books WHERE lib_id=? AND status<>'missing'", (lib["id"],))
     if lib["kind"] == "calibre":
-        n = scan_calibre(store, lib, job, stamp)
+        n = scan_calibre(store, lib, job, stamp, full)
     else:
         n = scan_folders(store, lib, job, stamp, full)
     if n == 0 and before:
@@ -62,7 +83,7 @@ def _ts(s):
         return time.time()
 
 
-def scan_calibre(store, lib, job, stamp):
+def scan_calibre(store, lib, job, stamp, full=False, only=None):
     src = os.path.join(lib["path"], "metadata.db")
     if not os.path.isfile(src):
         raise RuntimeError("There is no metadata.db in that folder, so it isn't a Calibre library. "
@@ -89,7 +110,7 @@ def scan_calibre(store, lib, job, stamp):
         if dst.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
             raise RuntimeError("Calibre's metadata.db looks damaged. In Calibre, run Library maintenance "
                                "> Restore database, then scan again.")
-        return _import_calibre(store, lib, job, stamp, dst)
+        return _import_calibre(store, lib, job, stamp, dst, full, only)
     finally:
         dst.close()
         for ext in ("", "-wal", "-shm", "-journal"):
@@ -97,7 +118,33 @@ def scan_calibre(store, lib, job, stamp):
                 os.remove(snap + ext)
 
 
-def _import_calibre(store, lib, job, stamp, db):
+def _import_calibre(store, lib, job, stamp, db, full, only):
+    """Only what changed in Calibre since last time is read again, plus books you edited here."""
+    import sync
+    merge = sync.calibre_merge(store, lib)
+    mark, count = f"cal_mod_{lib['id']}", db.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+    since, newest = store.setting(mark), db.execute("SELECT MAX(last_modified) FROM books").fetchone()[0] or ""
+    part_only = only is not None                     # just these books: the rest is not up to date yet
+    if only is None and not full and since and newest:
+        ids = {r[0] for r in db.execute("SELECT id FROM books WHERE last_modified>?", (since,))}
+        have = {int(r[0][8:]): r[1] for r in store.all("SELECT src_key, edits FROM books WHERE lib_id=? AND status<>'missing'", (lib["id"],))}
+        there = {r[0] for r in db.execute("SELECT id FROM books")}
+        ids |= there - set(have)
+        if merge:
+            ids |= {i for i, e in have.items() if e not in ("{}", "", None) and i in there}
+        only = ids
+        with store.tx() as c:
+            for i in range(0, len(gone := [f"calibre:{x}" for x in set(have) - there]), 500):
+                part = gone[i:i + 500]
+                c.execute(f"UPDATE books SET seen=0 WHERE lib_id=? AND src_key IN ({','.join('?' * len(part))})", (lib["id"], *part))
+            c.execute("UPDATE books SET seen=? WHERE lib_id=? AND status='ok' AND seen<>0", (stamp, lib["id"]))
+    where = ""
+    if only is not None:
+        db.execute("CREATE TEMP TABLE pick(id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT OR IGNORE INTO pick VALUES(?)", [(i,) for i in only])
+        where = "WHERE b.id IN (SELECT id FROM pick)"
+        job.touched = list(only)
+
     def group(sql):
         out = {}
         for bid, v in db.execute(sql):
@@ -115,11 +162,11 @@ def _import_calibre(store, lib, job, stamp, db):
     files = {}
     for bid, fmt, size, name in db.execute("SELECT book, format, uncompressed_size, name FROM data ORDER BY id"):
         files.setdefault(bid, []).append((fmt.lower(), size or 0, name))
-    total = db.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+    total = count if only is None else len(only)
     job.start(total, "Importing from Calibre")
     root, n = lib["path"], 0
-    rows = db.execute("""SELECT b.id, b.title, b.timestamp, b.pubdate, b.series_index, b.path, b.has_cover, c.text
-                         FROM books b LEFT JOIN comments c ON c.book=b.id ORDER BY b.id""")
+    rows = db.execute(f"""SELECT b.id, b.title, b.timestamp, b.pubdate, b.series_index, b.path, b.has_cover, c.text
+                         FROM books b LEFT JOIN comments c ON c.book=b.id {where} ORDER BY b.id""")
     while True:
         part = rows.fetchmany(1000)
         if not part:
@@ -137,6 +184,7 @@ def _import_calibre(store, lib, job, stamp, db):
                 year = str(b["pubdate"] or "")[:4]
                 se = series.get(b["id"], "")
                 fields = {
+                    "_raw": " & ".join(a.replace("|", ",") for a in authors.get(b["id"], [])),
                     "title": b["title"], "author": " & ".join(authors.get(b["id"], [])),
                     "series": se, "series_index": b["series_index"] if se else "",
                     "year": year if year > "1000" else "", "publisher": pubs.get(b["id"], ""),
@@ -146,12 +194,14 @@ def _import_calibre(store, lib, job, stamp, db):
                 bid = store.upsert(c, lib["id"], f"calibre:{b['id']}", kind, fields, paths, stamp,
                                    cover_src=os.path.join(folder, "cover.jpg") if b["has_cover"] else "",
                                    health="" if paths else "No file in Calibre", added=_ts(b["timestamp"]),
-                                   origin="Calibre")
+                                   origin="Calibre", merge=merge)
                 if rating.get(b["id"]):
                     c.execute("UPDATE books SET rating=? WHERE id=? AND rating=0", (rating[b["id"]] // 2, bid))
                 n += 1
         job.step(len(part))
-    return n
+    if newest and not part_only:
+        store.set_setting(mark, newest)
+    return count
 
 
 def strip_html(s):
@@ -304,7 +354,7 @@ def read_folder(lib, root, path, shallow, job):
             for f in sorted(names, key=core.natural_key):
                 if os.path.splitext(f)[1].lower() in exts:
                     p = os.path.join(d, f)
-                    kind, fields, health = read_comic(p, os.path.relpath(p, root))
+                    kind, fields, health = read_comic(p, os.path.relpath(p, root), os.path.basename(root))
                     yield _key(root, p), kind, fields, _sizes([p]), {"health": health}
 
 
@@ -626,7 +676,7 @@ def whole_pdf(path):
         return False
 
 
-def read_comic(path, rel):
+def read_comic(path, rel, top=""):
     ext = os.path.splitext(path)[1].lower()
     f, health, info = {}, "", {}
     if ext in COMIC_EXTS:
@@ -655,7 +705,7 @@ def read_comic(path, rel):
         health = "This PDF is cut short or damaged"
     p = parse_comic(os.path.splitext(os.path.basename(path))[0])
     parts = rel.replace("\\", "/").split("/")[:-1]
-    mag = any(re.search(r"\bmagazines?\b", x, re.I) for x in parts) or \
+    mag = any(re.search(r"\bmagazines?\b", x, re.I) for x in [top, *parts]) or \
         (p["month"] and not p["number"]) or "magazine" in info.get("Format", "").lower()
     series = info.get("Series") or p["series"]
     if not series or len(series) < 2:

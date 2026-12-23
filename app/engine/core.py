@@ -49,7 +49,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-AUDIO_EXTS = {".m4b", ".m4a", ".mp3", ".flac", ".ogg", ".opus", ".wma", ".aac"}
+AUDIO_EXTS = {".m4b", ".m4a", ".mp3", ".flac", ".ogg", ".opus", ".wma", ".aac", ".wav", ".mp4", ".oga", ".mka", ".aiff", ".aif"}
 EBOOK_EXTS = {".epub", ".mobi", ".azw", ".azw3", ".pdf"}
 EXTRA_EXTS = {".jpg", ".jpeg", ".png", ".nfo", ".cue", ".opf", ".txt"}  # copied along with audiobook folders
 

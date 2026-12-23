@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0
+- Two-way sync with Calibre and Audiobookshelf, by hand or automatic, with conflicts left for you to decide
+- Separate tabs for Books, Audiobooks, Comics and Magazines; comics and magazines open by title and can be
+  moved from one to the other
+- Fixed: audiobooks in a folder added as "Ebooks" were skipped without a word. One folder can now hold both,
+  and existing libraries are corrected and reread on the first start
+- Fixed: Calibre books that have an audio format next to an EPUB can be played and appear under Audiobooks
+- Fixed: magazines in a library that starts at the Magazines folder were read as comics
+- WMA, WAV, AIFF, MP4 and more audio formats; what a browser can't play is converted while you listen
+- Type a page number, or go to the first or last page
+- Colour themes, your own colours, light or dark
+- Rescanning a large Calibre library reads only what changed: seconds instead of minutes
+
 ## 1.1.1
 - Audiobook folders are read with the Shelf Sweeper 3.8 rules: series and title no longer swap when the
   album tag is only the series name, and lowercase series names are capitalised

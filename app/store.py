@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS books(
   id INTEGER PRIMARY KEY, lib_id INT, src_key TEXT, kind TEXT, status TEXT DEFAULT 'ok',
   merged_into INT, title TEXT, title_sort TEXT, author TEXT, author_sort TEXT,
   series TEXT, series_index TEXT, series_num REAL, year TEXT, publisher TEXT, language TEXT,
-  isbn TEXT, asin TEXT, narrator TEXT, description TEXT, tags TEXT, subtitle TEXT DEFAULT '', duration REAL DEFAULT 0,
+  isbn TEXT, asin TEXT, narrator TEXT, description TEXT, tags TEXT, subtitle TEXT DEFAULT '', listen INT DEFAULT 0, duration REAL DEFAULT 0,
   size INT DEFAULT 0, formats TEXT, cover_src TEXT, cover_v INT DEFAULT 0, health TEXT,
   added REAL, edits TEXT, rating INT DEFAULT 0, fav INT DEFAULT 0, seen INT DEFAULT 0,
   match TEXT DEFAULT '', match_ts REAL DEFAULT 0, prov TEXT, conf INT DEFAULT 0, note TEXT,
@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS b_added ON books(status, added);
 CREATE INDEX IF NOT EXISTS b_kind_t ON books(status, kind, title_sort);
 CREATE INDEX IF NOT EXISTS b_kind_a ON books(status, kind, author_sort, series, series_num);
 CREATE INDEX IF NOT EXISTS b_kind_n ON books(status, kind, added);
+CREATE INDEX IF NOT EXISTS b_listen_t ON books(status, title_sort) WHERE listen=1;
+CREATE INDEX IF NOT EXISTS b_listen_a ON books(status, author_sort, series, series_num) WHERE listen=1;
 CREATE INDEX IF NOT EXISTS b_series ON books(series, series_num);
 CREATE INDEX IF NOT EXISTS b_match ON books(status, match, id);
 CREATE INDEX IF NOT EXISTS b_merged ON books(merged_into) WHERE merged_into IS NOT NULL;
@@ -54,8 +56,11 @@ CREATE TABLE IF NOT EXISTS dupe_groups(
   id INTEGER PRIMARY KEY, key TEXT, kind TEXT, reason TEXT, detail TEXT, ids TEXT, keep INT,
   merge INT DEFAULT 0, sure INT DEFAULT 0, status TEXT DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS progress(book_id INTEGER PRIMARY KEY, pos TEXT, pct REAL, ts REAL);
-CREATE TABLE IF NOT EXISTS abs_links(
-  book_id INTEGER PRIMARY KEY, item_id TEXT, diff TEXT, differs INT, ts REAL);
+CREATE TABLE IF NOT EXISTS sync_items(
+  service TEXT, book_id INT, item_id TEXT, base TEXT DEFAULT '{}', diff TEXT DEFAULT '{}', state TEXT DEFAULT '',
+  ts REAL, PRIMARY KEY(service, book_id));
+CREATE INDEX IF NOT EXISTS sy_state ON sync_items(service, state);
+DROP TABLE IF EXISTS abs_links;
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   title, author, series, extra, tokenize="unicode61 remove_diacritics 2", prefix='2 3');
@@ -63,6 +68,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 
 EDITABLE = ("title", "subtitle", "author", "series", "series_index", "year", "publisher", "language",
             "isbn", "asin", "narrator", "description", "tags")
+
+
+AUDIO = (".m4b", ".m4a", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aac", ".wav", ".mp4", ".mka", ".aiff", ".aif")
 
 
 def split_authors(s):
@@ -115,10 +123,23 @@ class Store:
         have = {r[1] for r in self.w.execute("PRAGMA table_info(books)")}
         if have and "subtitle" not in have:                      # database from Stackroom 1.0
             self.w.execute("ALTER TABLE books ADD COLUMN subtitle TEXT DEFAULT ''")
+        listen = have and "listen" not in have                   # before 1.2
+        if listen:
+            self.w.execute("ALTER TABLE books ADD COLUMN listen INT DEFAULT 0")
         self.w.executescript(SCHEMA)
+        if listen:
+            self.w.execute(f"UPDATE books SET listen=1 WHERE id IN (SELECT book_id FROM files WHERE ext IN ({','.join('?' * len(AUDIO))}))", AUDIO)
+            # "Ebooks" folders skipped audio without a word: they now read both
+            self.w.execute("UPDATE libraries SET kind='mixed' WHERE kind='books'")
+            # magazines in a library that starts at the Magazines folder were read as comics: read those again
+            for i, p in self.w.execute("SELECT id, path FROM libraries WHERE kind='comics'").fetchall():
+                if re.search(r"magazine", os.path.basename(p.rstrip("/\\")), re.I):
+                    self.w.execute("DELETE FROM chunks WHERE lib_id=?", (i,))
+        self.upgraded = bool(listen)
         self.w.commit()
         self.decisions = DecisionsDB(os.path.join(data_dir, "decisions.db"))
         self._aliases = None
+        self.touched = []                        # books whose details changed during the scan that is running
 
     def _open(self):
         c = sqlite3.connect(self.path, check_same_thread=False, timeout=60)
@@ -221,8 +242,9 @@ class Store:
             c.execute("INSERT OR IGNORE INTO book_authors VALUES(?,?,?)", (bid, aid, i))
 
     def upsert(self, c, lib_id, src_key, kind, fields, files, stamp, cover_src="", health="", added=None, duration=0,
-               conf=70, note="", origin="File"):
+               conf=70, note="", origin="File", merge=None):
         """Insert or refresh a scanned book. Anything you edited is left alone."""
+        raw = fields.get("_raw", "")
         fields = {k: (str(v).strip() if v is not None else "") for k, v in fields.items() if k in EDITABLE}
         fields["title"] = fields.get("title") or "Untitled"
         fields["author"] = self.canon_authors(fields.get("author"))
@@ -233,11 +255,18 @@ class Store:
             conf, note = min(conf, 10), note or "No author found"
         extra = {"kind": kind, "cover_src": cover_src, "health": health, "seen": stamp, "conf": conf, "note": note,
                  "size": sum(f[1] for f in files),
+                 "listen": int(any(os.path.splitext(f[0])[1].lower() in AUDIO for f in files)),
                  "formats": ",".join(sorted({os.path.splitext(f[0])[1].lower().lstrip(".") for f in files}))}
         row = c.execute("SELECT * FROM books WHERE lib_id=? AND src_key=?", (lib_id, src_key)).fetchone()
         if row:
             bid = row["id"]
             edits = json.loads(row["edits"] or "{}")
+            if "kind" in edits:                      # you moved it between comics and magazines
+                extra.pop("kind")
+            if merge:                                # two-way sync decides which edited fields may follow the source again
+                kept = merge(c, row, edits, {**fields, "_raw": raw})
+                if kept != edits:
+                    edits, extra["edits"] = kept, json.dumps(kept)
             # what the source says is remembered under an edited field, never applied over it
             new = {k: v for k, v in fields.items() if k not in edits}
             self._derived(new)
@@ -262,6 +291,7 @@ class Store:
         c.executemany("INSERT INTO files(book_id,path,ext,size,pos) VALUES(?,?,?,?,?)",
                       [(bid, p, os.path.splitext(p)[1].lower(), s, i) for i, (p, s) in enumerate(files)])
         if not text_same:
+            self.touched.append(bid)
             self._index(c, bid, fresh=row is None)
         return bid
 
@@ -285,7 +315,7 @@ class Store:
         if text.get("title") == "":
             text.pop("title")
         other = {k: new[k] for k in ("status", "merged_into", "rating", "fav", "cover_v", "match", "match_ts", "conf",
-                                       "note") if k in new}
+                                       "note", "kind") if k in new}
         diff = {k: v for k, v in {**text, **other}.items() if (row[k] if row[k] is not None else "") != v}
         if not diff:
             return False
@@ -293,6 +323,8 @@ class Store:
         before = {k: row[k] for k in diff}
         before["_edits"], before["prov"] = row["edits"], row["prov"]
         prov = json.loads(row["prov"] or "{}")
+        if "kind" in diff:
+            edits["kind"] = 1
         for k in diff:
             if k in EDITABLE:
                 edits[k] = 1
@@ -320,13 +352,12 @@ class Store:
             if later:
                 return f"A later change touched the same books. Undo \u201c{later[0]}\u201d first."
             meta = json.loads(b["meta"] or "{}")
-            if meta.get("abs"):
-                import shelfserver
+            if meta.get("sync") or meta.get("abs"):
+                import sync
                 try:
-                    shelfserver.put_back(self, meta["abs"])
+                    sync.put_back(self, c, meta)
                 except ValueError as e:
                     return str(e)
-                c.executemany("UPDATE abs_links SET differs=1 WHERE book_id=?", [(r[1],) for r in meta["abs"]])
             moves = meta.get("moves", [])
             clash = next((m for m in moves if os.path.exists(m[0]) or not os.path.exists(m[1])), None)
             if clash:
@@ -342,6 +373,12 @@ class Store:
             for ch in c.execute("SELECT * FROM changes WHERE batch_id=? ORDER BY id DESC", (batch_id,)).fetchall():
                 old = json.loads(ch["before"])
                 old["edits"] = old.pop("_edits")
+                # already sent to Calibre? then the old value is an edit of its own, or the next import would undo the undo
+                sy = c.execute("SELECT base FROM sync_items WHERE service='calibre' AND book_id=?", (ch["book_id"],)).fetchone()
+                if sy:
+                    base, ed = json.loads(sy[0]), json.loads(old["edits"] or "{}")
+                    ed.update({k: 1 for k in old if k in EDITABLE and k in base and k not in ed})
+                    old["edits"] = json.dumps(ed)
                 self._write(c, ch["book_id"], old)
             for sid in meta.get("suggestions", []):
                 c.execute("UPDATE suggestions SET status='pending' WHERE id=?", (sid,))

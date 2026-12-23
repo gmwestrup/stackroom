@@ -150,7 +150,10 @@ def warm_covers(store, job, lib_id):
         job.step()
 
 
-def run_cleanup(store, job):
+def run_cleanup(store, job, ids=None):
+    """Title rules for every book, or only for the ones a scan changed."""
+    if ids is not None and not ids:
+        return "no titles changed"
     known = {r[0].lower() for r in store.all("""SELECT series FROM books WHERE status='ok' AND series<>''
              GROUP BY series HAVING COUNT(*)>1""")}
     total = store.val("SELECT COUNT(*) FROM books WHERE status='ok' AND kind IN ('ebook','audio')")
@@ -161,12 +164,21 @@ def run_cleanup(store, job):
     for r in store.all("SELECT series, COUNT(*) FROM books WHERE status='ok' AND series<>'' GROUP BY series ORDER BY 2"):
         spell[dedupe.norm_title(r[0])] = r[0]
     with store.tx() as c:
-        c.execute("DELETE FROM suggestions WHERE kind='clean' AND status='pending'")
+        if ids is None:
+            c.execute("DELETE FROM suggestions WHERE kind='clean' AND status='pending'")
+        else:
+            total = len(ids)
+            job.start(total, "Checking titles")
+            c.executemany("DELETE FROM suggestions WHERE kind='clean' AND status='pending' AND book_id=?", [(i,) for i in ids])
+    want = sorted(set(ids)) if ids is not None else None
     last = found = 0
     while True:
-        rows = store.all("""SELECT id,title,author,series,series_index,narrator,edits FROM books
-            WHERE id>? AND status='ok' AND kind IN ('ebook','audio') ORDER BY id LIMIT 2000""", (last,))
-        if not rows:
+        part = ""
+        if want is not None:
+            part, want = f"AND id IN ({','.join(map(str, want[:2000])) or 0})", want[2000:]
+        rows = store.all(f"""SELECT id,title,author,series,series_index,narrator,edits FROM books
+            WHERE id>? {part} AND status='ok' AND kind IN ('ebook','audio') ORDER BY id LIMIT 2000""", (last,))
+        if not rows and not want:
             return f"{found:,} titles could be tidied"
         out = []
         for b in rows:
@@ -185,7 +197,7 @@ def run_cleanup(store, job):
             for bid, new, why, score in out:
                 save_suggestion(c, bid, "clean", new, why, score, "Title rules")
         found += len(out)
-        last = rows[-1]["id"]
+        last = rows[-1]["id"] if rows else last
         job.step(len(rows))
 
 

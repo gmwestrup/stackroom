@@ -9,6 +9,7 @@ import re
 import secrets
 import string
 import sys
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -25,11 +26,11 @@ import core  # noqa: E402
 import features as F  # noqa: E402
 import lookup as L  # noqa: E402
 import scan as S  # noqa: E402
-import shelfserver as A  # noqa: E402
+import sync as Y  # noqa: E402
 from jobs import Runner  # noqa: E402
 from store import EDITABLE, Store, split_authors  # noqa: E402
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 IN_DOCKER = os.path.exists("/.dockerenv") or os.environ.get("STACKROOM_DOCKER") == "1"
 
 
@@ -53,6 +54,8 @@ app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True, P
 mimetypes.add_type("application/epub+zip", ".epub")
 mimetypes.add_type("audio/mp4", ".m4b")
 mimetypes.add_type("audio/mp4", ".m4a")
+for _e, _t in {".oga": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".mp4": "audio/mp4", ".wav": "audio/wav", ".mka": "audio/x-matroska"}.items():
+    mimetypes.add_type(_t, _e)
 mimetypes.add_type("application/x-mobipocket-ebook", ".mobi")
 mimetypes.add_type("application/vnd.amazon.ebook", ".azw3")
 mimetypes.add_type("application/vnd.comicbook+zip", ".cbz")
@@ -128,9 +131,22 @@ def headers(r):
     return r
 
 
+def look():
+    k = {"mode": "auto", "main": "#16382d", "acc": "#c9a04a"}
+    try:
+        k.update(json.loads(db.setting("look") or "{}"))
+    except ValueError:
+        pass
+    return k
+
+
 @app.get("/")
 def home():
-    r = send_from_directory(os.path.join(HERE, "static"), "index.html")
+    with open(os.path.join(HERE, "static", "index.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    k = look()
+    page = page.replace('<html lang="en">', f'<html lang="en" data-mode="{k["mode"]}" style="--main:{k["main"]};--acc:{k["acc"]}">')
+    r = Response(page, mimetype="text/html")
     r.headers["Cache-Control"] = "no-cache"
     return r
 
@@ -152,7 +168,9 @@ SORTS = {"title": "b.title_sort", "author": "b.author_sort, b.series, b.series_n
 
 def where(q):
     w, a = ["b.status=?"], [q.get("status") if q.get("status") in ("ok", "missing", "removed") else "ok"]
-    if q.get("kind") in ("ebook", "audio", "comic", "magazine"):
+    if q.get("kind") == "audio":                      # also a Calibre book that has an audio format next to its EPUB
+        w.append("b.listen=1")
+    elif q.get("kind") in ("ebook", "comic", "magazine"):
         w.append("b.kind=?"); a.append(q["kind"])
     elif q.get("kind") == "comics":
         w.append("b.kind IN ('comic','magazine')")
@@ -186,7 +204,7 @@ def where(q):
     return " AND ".join(w), a
 
 
-CARD = "b.id,b.kind,b.title,b.author,b.series,b.series_index,b.year,b.formats,b.cover_v,b.health,b.fav,b.rating,b.match,b.conf,p.pct"
+CARD = "b.id,b.kind,b.listen,b.title,b.author,b.series,b.series_index,b.year,b.formats,b.cover_v,b.health,b.fav,b.rating,b.match,b.conf,p.pct"
 
 
 @app.get("/api/books")
@@ -206,6 +224,8 @@ def summary():
     one = db.val
     return jsonify(
         version=VERSION, docker=IN_DOCKER, kinds=g, total=sum(g.values()),
+        listen=one("SELECT COUNT(*) FROM books b WHERE b.status='ok' AND b.listen=1"),
+        sync=one("SELECT COUNT(*) FROM sync_items s JOIN books b ON b.id=s.book_id WHERE s.state IN ('push','pull','conflict') AND b.status='ok'"),
         authors=one("SELECT COUNT(*) FROM authors"),
         series=one("SELECT COUNT(DISTINCT series) FROM books WHERE status='ok' AND series<>''"),
         fixups=one("SELECT COUNT(*) FROM suggestions s JOIN books b ON b.id=s.book_id WHERE s.status='pending' AND b.status='ok'"),
@@ -239,27 +259,32 @@ def book(bid):
     return jsonify(d)
 
 
+def kind_sql(k, t=""):
+    return {"audio": f"AND {t}listen=1", "ebook": f"AND {t}kind='ebook'", "comic": f"AND {t}kind='comic'",
+            "magazine": f"AND {t}kind='magazine'", "comics": f"AND {t}kind IN ('comic','magazine')"}.get(k or "", "")
+
+
 @app.get("/api/authors")
 def authors():
     q, page = request.args.get("q", ""), max(0, int(request.args.get("page", 0)))
     like = "%" + re.sub(r"([%_\\])", r"\\\1", q.lower()) + "%"
-    rows = db.all("""SELECT a.name, COUNT(*) n FROM authors a JOIN book_authors x ON x.author_id=a.id
-        JOIN books b ON b.id=x.book_id AND b.status='ok' WHERE (a.sort LIKE ? ESCAPE '\\' OR lower(a.name) LIKE ? ESCAPE '\\')
-        GROUP BY a.id ORDER BY a.sort LIMIT 201 OFFSET ?""", (like, like, page * 200))
-    return jsonify(items=[dict(r) for r in rows[:200]], more=len(rows) > 200)
+    kw = kind_sql(request.args.get("kind"), "b.")
+    core_sql = f"""FROM authors a JOIN book_authors x ON x.author_id=a.id
+        JOIN books b ON b.id=x.book_id AND b.status='ok' {kw} WHERE (a.sort LIKE ? ESCAPE '\\' OR lower(a.name) LIKE ? ESCAPE '\\')"""
+    rows = db.all(f"SELECT a.name, COUNT(*) n {core_sql} GROUP BY a.id ORDER BY a.sort LIMIT 200 OFFSET ?", (like, like, page * 200))
+    return jsonify(items=[dict(r) for r in rows], total=db.val(f"SELECT COUNT(DISTINCT a.id) {core_sql}", (like, like)))
 
 
 @app.get("/api/series")
 def series():
     q, page = request.args.get("q", ""), max(0, int(request.args.get("page", 0)))
     like = "%" + re.sub(r"([%_\\])", r"\\\1", q) + "%"
-    k = request.args.get("kind", "")
-    kw = "AND kind IN ('comic','magazine')" if k == "comics" else "AND kind=?" if k else ""
-    rows = db.all(f"""SELECT series name, COUNT(*) n, MIN(id) id, MIN(cover_v) cover_v, MAX(author) author FROM books
-        WHERE status='ok' AND series<>'' {kw} AND series LIKE ? ESCAPE '\\' GROUP BY series
-        ORDER BY series COLLATE NOCASE LIMIT 201 OFFSET ?""",
-                  (*([k] if k and k != "comics" else []), like, page * 200))
-    return jsonify(items=[dict(r) for r in rows[:200]], more=len(rows) > 200)
+    per = min(200, int(request.args.get("per", 200)))
+    w = f"FROM books WHERE status='ok' AND series<>'' {kind_sql(request.args.get('kind'))} AND series LIKE ? ESCAPE '\\'"
+    # with a single MIN(), SQLite takes the other columns from that same book: number one gives the cover
+    rows = db.all(f"SELECT series name, COUNT(*) n, id, cover_v, kind, MIN(COALESCE(series_num, 9e9)) {w} GROUP BY series "
+                  f"ORDER BY series COLLATE NOCASE LIMIT ? OFFSET ?", (like, per, page * per))
+    return jsonify(items=[dict(r) for r in rows], total=db.val(f"SELECT COUNT(DISTINCT series) {w}", (like,)))
 
 
 @app.get("/cover/<int:bid>")
@@ -292,6 +317,29 @@ def get_file(fid):
         who = split_authors(b["author"])[:1] if b["kind"] == "ebook" else []
         name = core.sanitize(" - ".join([b["title"], *who])) + f["ext"]
     return send_file(f["path"], as_attachment=dl, download_name=name, conditional=True)
+
+
+@app.get("/listen/<int:fid>")
+def listen(fid):
+    """For formats a browser can't play (WMA, AIFF, some M4A): converted to MP3 while you listen."""
+    import shutil
+    import subprocess
+    f = file_row(fid)
+    if f["ext"] not in core.AUDIO_EXTS:
+        abort(404)
+    if not shutil.which("ffmpeg"):
+        raise ValueError("Playing this format needs FFmpeg on the computer that runs Stackroom.")
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-ss", str(max(0.0, float(request.args.get("t") or 0))), "-i", f["path"],
+                          "-map", "0:a:0", "-f", "mp3", "-b:a", "96k", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def gen():
+        try:
+            while chunk := p.stdout.read(1 << 15):
+                yield chunk
+        finally:
+            p.kill()
+            p.wait()
+    return Response(gen(), mimetype="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/book/<int:bid>/zip")
@@ -350,6 +398,9 @@ def plural(n, w):
 def edit():
     j = request.json
     ids, f = pick(j), {k: v for k, v in j["fields"].items() if k in EDITABLE + ("rating", "fav")}
+    if j["fields"].get("kind") in ("comic", "magazine"):         # only between these two
+        f["kind"] = j["fields"]["kind"]
+        ids = [i for i in ids if db.val("SELECT kind FROM books WHERE id=?", (i,)) in ("comic", "magazine")]
     src = {k: str(v)[:40] for k, v in (j.get("sources") or {}).items()}
     if len(ids) > 1:
         f.pop("title", None)
@@ -408,46 +459,110 @@ def mark():
 
 
 # ---------------------------------------------------------------------------
-# Audiobookshelf
+# Two-way sync with Calibre and Audiobookshelf
 # ---------------------------------------------------------------------------
-SURE = " AND b.match IN ('verified','yours')"
+def svc_of(svc):
+    if svc not in Y.NAME:
+        abort(404)
+    return svc
 
 
-@app.get("/api/abs")
-def abs_list():
-    q = request.args
-    w = "l.differs=1 AND b.status='ok'" + (SURE if q.get("which", "sure") == "sure" else "")
-    pg = max(0, int(q.get("page", 0)))
-    rows = db.all(f"SELECT l.diff,b.id,b.title,b.author,b.cover_v,b.kind FROM abs_links l JOIN books b ON b.id=l.book_id WHERE {w} "
-                  f"ORDER BY b.author_sort,b.series,b.series_num LIMIT 50 OFFSET ?", (pg * 50,))
-    n = lambda x="": db.val(f"SELECT COUNT(*) FROM abs_links l JOIN books b ON b.id=l.book_id WHERE l.differs=1 AND b.status='ok'{x}")
-    return jsonify(ready=bool(db.setting("abs_url") and db.setting("abs_token")), linked=db.val("SELECT COUNT(*) FROM abs_links"),
-                   sure=n(SURE), all=n(), ts=db.val("SELECT MAX(ts) FROM abs_links"),
-                   items=[{**dict(r), "diff": [[k, *v] for k, v in json.loads(r["diff"]).items()]} for r in rows])
+@app.get("/api/sync")
+def sync_status():
+    out = []
+    for svc, name in Y.NAME.items():
+        n = dict(db.all("""SELECT s.state, COUNT(*) FROM sync_items s JOIN books b ON b.id=s.book_id
+            WHERE s.service=? AND b.status='ok' GROUP BY s.state""", (svc,)))
+        out.append(dict(id=svc, name=name, ready=Y.ready(db, svc), mode=Y.mode(db, svc), last=float(db.setting(f"{svc}_run") or 0),
+                        push=n.get("push", 0), pull=n.get("pull", 0), conflict=n.get("conflict", 0), unsure=n.get("unsure", 0),
+                        linked=sum(n.values()) if svc == "abs" else db.val(
+                            "SELECT COUNT(*) FROM books b JOIN libraries l ON l.id=b.lib_id WHERE l.kind='calibre' AND b.status='ok'")))
+    return jsonify(out)
 
 
-@app.post("/api/abs/test")
-def abs_test():
-    libs = A.Server(db).libraries()
-    return jsonify(msg=f"Connected. {plural(len(libs), 'book library').replace('librarys', 'libraries')}: " + ", ".join(x.get("name", "") for x in libs))
+@app.get("/api/sync/<svc>")
+def sync_list(svc):
+    q, pg = request.args, max(0, int(request.args.get("page", 0)))
+    rows = db.all("""SELECT s.diff,b.id,b.title,b.author,b.cover_v,b.kind FROM sync_items s JOIN books b ON b.id=s.book_id
+        WHERE s.service=? AND s.state=? AND b.status='ok' ORDER BY b.author_sort,b.series,b.series_num,b.id LIMIT 50 OFFSET ?""",
+                  (svc_of(svc), q.get("which", "push"), pg * 50))
+    return jsonify([{**dict(r), "diff": [[k, *v] for k, v in json.loads(r["diff"]).items()]} for r in rows])
 
 
-@app.post("/api/abs/compare")
-def abs_compare():
-    A.Server(db)
-    return jsonify(job=jobs.add("Compare with Audiobookshelf", lambda x: A.compare(db, x)).id)
+def rescan_now(lib, job, full=False):
+    """Read a library inside a job that is already running."""
+    job.touched = []
+    msg = S.scan(db, lib, job, full)
+    for bid in job.touched[:20000]:                    # changed in Calibre: its cover may have, too
+        r = db.one("SELECT id,cover_v FROM books WHERE lib_id=? AND src_key=?", (lib["id"], f"calibre:{bid}"))
+        for size in ("t", "l") if r and not r["cover_v"] else ():
+            p = F.cover_path(db, r["id"], 0, size)
+            for x in (p, p + ".none"):
+                if os.path.exists(x):
+                    os.remove(x)
+    return msg
 
 
-@app.post("/api/abs/send")
-def abs_send():
-    j = request.json
-    ids = [int(i) for i in j["ids"]] if j.get("ids") else [r[0] for r in db.all(
-        "SELECT l.book_id FROM abs_links l JOIN books b ON b.id=l.book_id WHERE l.differs=1 AND b.status='ok'"
-        + (SURE if j.get("which", "sure") == "sure" else ""))]
+def start_sync(svc):
+    return jobs.add(f"Sync with {Y.NAME[svc]}", lambda x: Y.run(db, svc, x, lambda lib, full: rescan_now(lib, x, full)))
+
+
+@app.post("/api/sync/<svc>/<what>")
+def sync_do(svc, what):
+    j = request.get_json(silent=True) or {}
+    svc_of(svc)
+    if what == "mode":
+        if j.get("mode") not in ("ask", "auto"):
+            abort(400)
+        db.set_setting(f"{svc}_mode", j["mode"])
+        db.set_setting(f"{svc}_seen", db.val("SELECT MAX(id) FROM changes") or 0)
+        return jsonify(job=start_sync(svc).id if j["mode"] == "auto" else None)
+    if what == "test":
+        return jsonify(msg=Y.server(db, svc).test(db))
+    if what == "run":
+        Y.server(db, svc)
+        return jsonify(job=start_sync(svc).id)
+    which = j.get("which", "push")
+    ids = [int(i) for i in j["ids"]] if j.get("ids") else Y.ids_in(db, svc, which)
     if not ids:
-        raise ValueError("There is nothing to send.")
-    A.Server(db)
-    return jsonify(job=jobs.add(f"Send {plural(len(ids), 'book')} to Audiobookshelf", lambda x: A.send(db, ids, x)).id)
+        raise ValueError("There is nothing waiting here.")
+    # one book you looked at: do all of it. A whole list: only what the list is about
+    hows = ("push", "conflict", "unsure", "pull") if j.get("ids") else (which,)
+    if what == "send":
+        Y.server(db, svc)
+        return jsonify(job=jobs.add(f"Send {plural(len(ids), 'book')} to {Y.NAME[svc]}", lambda x: Y.send(db, svc, ids, x, hows)).id)
+    if what == "take":
+        return jsonify(job=jobs.add(f"Bring in {plural(len(ids), 'book')} from {Y.NAME[svc]}", lambda x: Y.take(db, svc, ids, x, hows)).id)
+    if what == "leave":
+        Y.leave(db, svc, ids)
+        return jsonify(ok=True)
+    abort(404)
+
+
+def keep_in_step():
+    """Automatic sync: your changes go out after half a minute of quiet, a full check runs every half hour."""
+    while True:
+        time.sleep(10)
+        try:
+            for svc in Y.NAME:
+                if jobs.busy() or Y.mode(db, svc) != "auto" or not Y.ready(db, svc):
+                    continue
+                top, seen = db.val("SELECT MAX(id) FROM changes") or 0, int(db.setting(f"{svc}_seen") or 0)
+                if time.time() - float(db.setting(f"{svc}_tried") or 0) > 1800:
+                    db.set_setting(f"{svc}_tried", time.time())
+                    db.set_setting(f"{svc}_seen", top)
+                    start_sync(svc)
+                elif top > seen and time.time() - (db.val("SELECT MAX(ts) FROM batches") or 0) > 30:
+                    ids = [r[0] for r in db.all("SELECT DISTINCT book_id FROM changes WHERE id>?", (seen,))]
+                    db.set_setting(f"{svc}_seen", top)
+                    if svc == "calibre":
+                        ids = [i for i in ids if (db.val("SELECT src_key FROM books WHERE id=?", (i,)) or "").startswith("calibre:")]
+                    else:
+                        ids = [i for i in ids if Y.get_row(db, svc, i)[2]]
+                    if ids:
+                        jobs.add(f"Send {plural(len(ids), 'book')} to {Y.NAME[svc]}", lambda x, s=svc, i=ids: Y.send(db, s, i, x))
+        except Exception as e:                          # a server that is off for the night is not a reason to stop
+            print("sync:", e, flush=True)
 
 
 @app.get("/api/sources/test")
@@ -645,11 +760,12 @@ def run(what):
 def start_scan(lib, full=False):
     lib = dict(lib)
     def go(x):
-        msg = S.scan(db, lib, x, full)
+        db.touched = []
+        msg = rescan_now(lib, x, full)
         if lib["kind"] == "comics":
             F.warm_covers(db, x, lib["id"])
         if lib["kind"] != "comics":
-            msg += "; " + F.run_cleanup(db, x)
+            msg += "; " + F.run_cleanup(db, x, None if full or len(db.touched) > 20000 else db.touched)
         return msg
     return jobs.add(f"Scan {lib['name']}", go)
 
@@ -660,11 +776,12 @@ def lib_add():
     path = os.path.abspath(j["path"].strip().strip('"'))
     if not os.path.isdir(path):
         raise ValueError(f"There's no folder at {path}.")
-    kind = j.get("kind") or ("calibre" if os.path.isfile(os.path.join(path, "metadata.db")) else "books")
+    kind = j.get("kind") or "auto"
+    kind = S.guess_kind(path) if kind == "auto" else "mixed" if kind == "books" else kind
     if kind not in ("calibre", "books", "audio", "mixed", "comics"):
         raise ValueError("Unknown library type.")
     if kind == "calibre" and not os.path.isfile(os.path.join(path, "metadata.db")):
-        raise ValueError("That folder has no metadata.db, so it isn't a Calibre library. Choose \u201cEbooks\u201d instead.")
+        raise ValueError("That folder has no metadata.db, so it isn't a Calibre library. Choose \u201cBooks and audiobooks\u201d instead.")
     if db.val("SELECT 1 FROM libraries WHERE path=?", (path,)):
         raise ValueError("That folder is already in Stackroom.")
     with db.tx() as c:
@@ -685,6 +802,7 @@ def lib_update(i):
         if jobs.busy():
             raise ValueError("Wait for the running job to finish first.")
         with db.tx() as c:
+            c.execute("DELETE FROM sync_items WHERE book_id IN (SELECT id FROM books WHERE lib_id=?)", (i,))
             for t, k in (("files", "book_id"), ("book_authors", "book_id"), ("suggestions", "book_id"),
                          ("progress", "book_id"), ("fts", "rowid")):
                 c.execute(f"DELETE FROM {t} WHERE {k} IN (SELECT id FROM books WHERE lib_id=?)", (i,))
@@ -694,6 +812,13 @@ def lib_update(i):
             c.execute("DELETE FROM dupe_groups WHERE status='open'")
             c.execute("DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM book_authors)")
         return jsonify(ok=True)
+    if j.get("kind") and j["kind"] != l["kind"]:
+        if "calibre" in (l["kind"], j["kind"]) or j["kind"] not in ("audio", "mixed", "comics"):
+            raise ValueError("A Calibre library stays a Calibre library. Remove it and add the folder again to read it differently.")
+        with db.tx() as c:
+            c.execute("UPDATE libraries SET kind=? WHERE id=?", (j["kind"], i))
+            c.execute("DELETE FROM chunks WHERE lib_id=?", (i,))
+        return jsonify(ok=True, job=start_scan(db.one("SELECT * FROM libraries WHERE id=?", (i,))).id)
     if "allow_changes" in j:
         on = bool(j["allow_changes"])
         if on:
@@ -723,7 +848,7 @@ def upload(i):
     for up in request.files.getlist("files"):
         name = core.sanitize(os.path.basename((up.filename or "").replace("\\", "/")))
         ext = os.path.splitext(name)[1].lower()
-        ok = S.COMIC_EXTS | {".pdf"} if l["kind"] == "comics" else core.EBOOK_EXTS if l["kind"] == "books" else \
+        ok = S.COMIC_EXTS | {".pdf"} if l["kind"] == "comics" else \
             core.AUDIO_EXTS if l["kind"] == "audio" else S.ALL_EXTS
         if ext not in ok:
             raise ValueError(f"{name} doesn't belong in this kind of library.")
@@ -773,15 +898,21 @@ def browse():
 @app.route("/api/settings", methods=["GET", "POST"])
 def settings():
     if request.method == "POST":
-        for k in ("comicvine_key", "hardcover_token", "google_key", "contact", "abs_url", "abs_token"):
+        if "look" in request.json:
+            k = request.json["look"]
+            if k.get("mode") not in ("auto", "light", "dark") or not all(re.fullmatch(r"#[0-9a-f]{6}", str(k.get(x)).lower()) for x in ("main", "acc")):
+                raise ValueError("That isn't a colour Stackroom understands.")
+            db.set_setting("look", json.dumps({x: k[x] for x in ("mode", "main", "acc")}))
+        for k in ("comicvine_key", "hardcover_token", "google_key", "contact", "abs_url", "abs_token", "calibre_url", "calibre_user", "calibre_pass"):
             if k in request.json:
-                if k == "abs_url" and request.json[k].strip() and not re.match(r"https?://", request.json[k].strip()):
-                    raise ValueError("The Audiobookshelf address needs to start with http:// or https://")
+                if k.endswith("_url") and request.json[k].strip() and not re.match(r"https?://", request.json[k].strip()):
+                    raise ValueError("The address needs to start with http:// or https://")
                 db.set_setting(k, request.json[k].strip())
         L.net.off.clear()
     k = L.keys_of(db)                               # keys are never sent back to the browser
     return jsonify(comicvine="comicvine" in k, hardcover="hardcover" in k, google="google" in k,
-                   contact=db.setting("contact"), data=db.data, abs_url=db.setting("abs_url"), abs=bool(db.setting("abs_token")))
+                   contact=db.setting("contact"), data=db.data, abs_url=db.setting("abs_url"), abs=bool(db.setting("abs_token")), look=look(),
+                   calibre_url=db.setting("calibre_url"), calibre_user=db.setting("calibre_user"), calibre=bool(db.setting("calibre_pass")))
 
 
 # ---------------------------------------------------------------------------
@@ -995,6 +1126,11 @@ def serve(host=None, port=None):
     host = host or os.environ.get("HOST") or ("0.0.0.0" if IN_DOCKER else "127.0.0.1")
     port = int(port or os.environ.get("PORT") or 8790)
     print(f"Stackroom {VERSION} on http://{host}:{port}   data: {db.data}", flush=True)
+    if db.upgraded:                                     # new reading rules: go over everything once
+        db.upgraded = False
+        for l in db.all("SELECT * FROM libraries"):
+            start_scan(l, full=l["kind"] == "calibre")
+    threading.Thread(target=keep_in_step, daemon=True).start()
     w(app, host=host, port=port, threads=12, channel_timeout=300, max_request_body_size=4 * 1024 ** 3)
 
 

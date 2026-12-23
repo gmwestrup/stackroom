@@ -1,36 +1,14 @@
-# Getting this onto GitHub
+# Putting a new version on GitHub
 
-This folder is already a git repository: one commit on `main`, tagged `v1.1.1`, authored as gmwestrup.
-You do not need to run `git init`.
+1. Unzip the package and copy everything inside its `stackroom` folder over your own `stackroom` folder. Choose
+   to replace files. Your history and settings are kept, because the package has no `.git` folder.
+2. In GitHub Desktop, the changed files appear. Type a summary such as `Stackroom 1.2.0` and press **Commit to main**.
+3. Press **Push origin**.
+4. On GitHub, the **Actions** tab runs the tests and builds the Docker image. When "Build Docker image" has a green
+   tick, update Portainer: open the stack, then **Editor**, turn on **Re-pull image**, and press **Update the stack**.
 
-## With GitHub Desktop
-1. **File > Add local repository**, choose this folder.
-2. **Publish repository**. Name it `stackroom`. Untick "Keep this code private" if you want it public.
-3. **Repository > Push** so the tag goes too.
+To give the version its own Docker tag as well, go to **History** in GitHub Desktop, right-click the commit, choose
+**Create tag**, type `v1.2.0`, and push again.
 
-## With the command line
-Create an empty repository called `stackroom` on GitHub (no README, licence or .gitignore), then:
-```bash
-cd stackroom
-git remote add origin https://github.com/gmwestrup/stackroom.git
-git push -u origin main --tags
-```
-
-## If the .git folder didn't survive unzipping
-Some unzip tools skip hidden folders. Use the bundle instead:
-```bash
-git clone -b main stackroom.bundle stackroom
-cd stackroom
-git remote set-url origin https://github.com/gmwestrup/stackroom.git
-git push -u origin main --tags
-```
-
-## After the first push
-- The **Actions** tab runs the tests on Linux, starts Stackroom on Windows, and builds the Docker image. The
-  image is published to `ghcr.io/gmwestrup/stackroom` only if it starts and answers.
-- To pull the image without a login (Portainer, for example): your GitHub profile > **Packages** >
-  `stackroom` > **Package settings** > **Change visibility** > Public.
-- Later changes: `git add -A`, `git commit -m "..."`, `git push`. For a release, change `VERSION` in
-  `app/web.py`, then `git tag -a v1.2.0 -m "Version 1.2.0"` and `git push --tags`.
-
-`.gitignore` leaves out the `config` folder and database files, where your library details and tokens live.
+The `.bundle` file next to the folder is a spare copy with the full history. You only need it if your own copy is lost:
+`git clone -b main stackroom-1.2.0.bundle stackroom`.
