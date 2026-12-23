@@ -96,8 +96,10 @@ while web.jobs.busy(): time.sleep(.05)
 j=[j for j in web.jobs.jobs.values() if j.name=="Drop folder"][-1]; print(j.msg,list(j.logs)); print(tree(D))
 t=one("Treasure Island"); ok(t["kind"]=="audio" and len(fid(t["id"]))==2,t); ok(c.get(f"/cover/{t['id']}").status_code==200,"cover came along"); ok(one("The Moonstone")["match"]=="verified",one("The Moonstone"))
 ok("_Already have/again.epub" in tree(D) and "_Needs a look/broken.epub" in tree(D) and "half.epub.part" in tree(D) and not any("mp3" in x for x in tree(D)),tree(D))
-# OWNER: what root makes belongs to the owner of the library
-subprocess.run(["chown","-R","1000:1000",CL]); mk.epub(T+"/w.epub","The Invisible Man","H. G. Wells"); r=up((T+"/w.epub","w.epub")); ok(r.json["added"]==1,r.json); wait(); p=get(f"/api/book/{one('The Invisible Man')['id']}")["files"][0]["path"]; ok(all(os.stat(q).st_uid==1000 for q in (p,os.path.dirname(p),os.path.dirname(os.path.dirname(p)))),"owner"); post("/api/edit",{"ids":[one("The Invisible Man")["id"]],"fields":{"publisher":"Zz"}}); post("/api/run/save",{"ids":[one("The Invisible Man")["id"]]}); wait(); ok(os.stat(p).st_uid==1000,"owner kept after saving")
+# OWNER: what root makes (as in Docker) belongs to the owner of the library. Only root can give files away, so elsewhere it is our own id
+ROOT=hasattr(os,"geteuid") and os.geteuid()==0; WHO=1000 if ROOT else os.stat(CL).st_uid
+if ROOT: subprocess.run(["chown","-R","1000:1000",CL],check=True)
+mk.epub(T+"/w.epub","The Invisible Man","H. G. Wells"); r=up((T+"/w.epub","w.epub")); ok(r.json["added"]==1,r.json); wait(); p=get(f"/api/book/{one('The Invisible Man')['id']}")["files"][0]["path"]; ok(all(os.stat(q).st_uid==WHO for q in (p,os.path.dirname(p),os.path.dirname(os.path.dirname(p)))),"owner"); post("/api/edit",{"ids":[one("The Invisible Man")["id"]],"fields":{"publisher":"Zz"}}); post("/api/run/save",{"ids":[one("The Invisible Man")["id"]]}); wait(); ok(os.stat(p).st_uid==WHO,"owner kept after saving")
 # convert
 post("/api/convert",{"id":one("The Moonstone")["id"],"to":"azw3"}); print(wait()); ok({"epub","azw3"}=={f["ext"] for f in fid(one("The Moonstone")["id"])},"converted and joined")
 # back to Calibre
