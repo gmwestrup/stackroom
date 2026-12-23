@@ -1,0 +1,22 @@
+# For NAS systems where published ports don't reach the container (some Asustor setups):
+#   docker compose -f docker-compose.host.yml up -d --build
+# Same as docker-compose.yml, but the container shares the NAS's own network.
+# On Asustor, host paths start with /share/ and capital letters matter.
+services:
+  stackroom:
+    build: .
+    image: stackroom:local
+    container_name: stackroom
+    network_mode: host
+    environment:
+      PORT: "8790"
+      TZ: America/New_York
+      # STACKROOM_PASSWORD: choose-one
+    volumes:
+      - ./config:/config
+      - /path/to/Calibre-Library:/books/calibre:ro
+      - /path/to/audiobooks:/books/audiobooks:ro
+      # - /path/to/comics:/books/comics:ro
+      # - /path/to/drop-folder:/import
+      # - /path/to/clean-copy:/clean
+    restart: unless-stopped

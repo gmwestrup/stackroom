@@ -1,0 +1,27 @@
+# Builds Stackroom from this folder:  docker compose up -d --build
+# Then open http://YOUR-SERVER:8790
+#
+# Change the paths on the left of each ":" first. ":ro" means read-only: the
+# container cannot change those files at all. Take it off a line when you want
+# Stackroom to run that library, save details into its files or add books to it.
+services:
+  stackroom:
+    build:
+      context: .
+      args:
+        CONVERT: "0"                        # "1" adds Calibre's converter (about 1 GB more)
+    image: stackroom:local
+    container_name: stackroom
+    ports:
+      - "8790:8790"
+    environment:
+      TZ: America/New_York
+      # STACKROOM_PASSWORD: choose-one      # asks for a password (write $ as $$)
+    volumes:
+      - ./config:/config                    # database, covers and tokens. Back this up
+      - /path/to/Calibre-Library:/books/calibre:ro
+      - /path/to/audiobooks:/books/audiobooks:ro
+      # - /path/to/comics:/books/comics:ro
+      # - /path/to/drop-folder:/import      # new books that land here are brought in
+      # - /path/to/clean-copy:/clean        # for "Clean copy" (must be writable)
+    restart: unless-stopped
