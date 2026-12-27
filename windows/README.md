@@ -2,7 +2,7 @@
 
 Runs on your PC and opens in your browser at `http://127.0.0.1:8790`. Other computers can't reach it.
 
-1. Install Python 3.9 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
+1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
 2. Double-click `Install (run once).bat`.
 3. Double-click `Stackroom.pyw`. Close the small window to stop Stackroom.
 

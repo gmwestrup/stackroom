@@ -41,7 +41,7 @@ The two must be identical, and the test stops the release if they aren't.
 
 | Workflow | When | What |
 |---|---|---|
-| **CI** | Every push and pull request | Smoke test on Python 3.9 and 3.12, the larger tests, writing into real files with Calibre, a start on Windows, the workflow files, the versions, and the changelog |
+| **CI** | Every push and pull request | Smoke test on Python 3.10 and 3.12, the larger tests, writing into real files with Calibre, a start on Windows, the workflow files, the versions, and the changelog |
 | **Release** | A push that changes `docker/app/web.py` or `windows/app/web.py` | Same version everywhere, smoke test, notes for this version; then the zips and the release |
 | **Publish Docker image** | A push that changes `docker/`, and every release | Builds the image, starts it, and only then publishes it |
 

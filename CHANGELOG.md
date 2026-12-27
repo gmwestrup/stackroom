@@ -14,7 +14,6 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Docker images with a version number: `:1.3.0` and `:1.3`, and the same with `-full`
 - `CONTRIBUTING.md`, `SECURITY.md`, a pull request template and a feature request form
 - A quick smoke test, and tools that raise the version and roll this changelog
-- Python 3.9 is now tested too
 
 ### Changed
 

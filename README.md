@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 ![Version](https://img.shields.io/badge/version-1.3.0-17382d)
-![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Windows and Docker](https://img.shields.io/badge/runs%20on-Windows%20%7C%20Docker-17382d)
 ![Status: beta](https://img.shields.io/badge/status-beta-orange)
 [![CI](https://github.com/gmwestrup/stackroom/actions/workflows/ci.yml/badge.svg)](https://github.com/gmwestrup/stackroom/actions/workflows/ci.yml)
@@ -39,7 +39,7 @@ One place for ebooks, audiobooks, comics and magazines, for you alone or for the
 Both editions contain the same `app/` folder, file for file. The tests check that.
 
 ## Install on Windows
-1. Install Python 3.9 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
+1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
 2. From [Releases](https://github.com/gmwestrup/stackroom/releases), download `stackroom-windows-v….zip` and unzip it. (Or **Code > Download ZIP**, and open its `windows` folder.)
 3. Double-click `Install (run once).bat`.
 4. Double-click `Stackroom.pyw`. Your browser opens. Close the small window to stop Stackroom.
