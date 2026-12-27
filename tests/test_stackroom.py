@@ -210,7 +210,7 @@ FA.add("i4", tail(pir), title="The Pirate King", authors=[{"id": "a3", "name": "
 FA.add("i5", "/audiobooks/Elsewhere/Cabal", title="Cabal", authors=[{"id": "a4", "name": "Clive Barker"}])
 FA.add("i6", "/audiobooks/Not/Mine", title="Something Else", authors=[{"id": "a5", "name": "No One"}])
 sync = lambda: {x["id"]: x for x in get("/api/sync")}["abs"]; which = lambda w: {i["id"]: x for q in ("push", "pull", "conflict", "unsure") for i in get("/api/sync/abs?which=" + q) if (x := {k: (a, b) for k, a, b, h in i["diff"] if h == w})}
-ok(c.post("/api/sync/abs/run", json={}, headers=HD).status_code == 400, "needs an address"); ok(c.post("/api/settings", json={"abs_url": "192.168.1.2:13378"}, headers=HD).status_code == 400, "needs http")
+ok(c.post("/api/sync/abs/run", json={}, headers=HD).status_code == 400, "needs an address"); ok(c.post("/api/settings", json={"abs_url": "192.168.x.x:13378"}, headers=HD).status_code == 400, "needs http")
 post("/api/settings", {"abs_url": FA.start() + "/", "abs_token": "bad"}); r = c.post("/api/sync/abs/test", json={}, headers=HD); ok(r.status_code == 400 and "key" in r.json["error"], r.data)
 post("/api/settings", {"abs_token": "good"}); ok(post("/api/sync/abs/test")["msg"].endswith("Audiobooks"), "connected"); ok(b"good" not in c.get("/api/settings").data, "the key is never sent back")
 post("/api/sync/abs/run"); ok("5 of" in wait(), "matched"); d = which("unsure")

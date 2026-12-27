@@ -23,7 +23,7 @@ if len(sys.argv) > 1:
 import make_library
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as T:
     lib = os.path.join(T, "lib"); make_library.build(lib)
-    p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "web.py")], env={**os.environ, "DATA_DIR": os.path.join(T, "data"), "PORT": "8799", "HOST": "127.0.0.1"})
+    p = subprocess.Popen([sys.executable, os.path.join(ROOT, "windows" if os.name == "nt" else "docker", "app", "web.py")], env={**os.environ, "DATA_DIR": os.path.join(T, "data"), "PORT": "8799", "HOST": "127.0.0.1"})
     try:
         print("Started, version", up()["version"])
         for name, kind in (("Calibre", "calibre"), ("Books", "books"), ("Audio", "audio"), ("Comics", "comics")):

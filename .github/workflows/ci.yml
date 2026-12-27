@@ -1,4 +1,4 @@
-name: Tests
+name: CI
 
 on:
   push:
@@ -10,37 +10,89 @@ permissions:
   contents: read
 
 jobs:
-  linux:
+  smoke-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false      # one flaky/cancelled job must not cancel the others
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: pip install -r docker/requirements.txt
+
+      - name: Byte-compile both editions
+        run: |
+          python -m compileall -q docker/app windows/app tests tools
+          python -m py_compile windows/Stackroom.pyw
+
+      - name: Run smoke test
+        run: python tests/test_smoke.py
+
+      - name: Validate workflows, compose files, version consistency and changelog
+        run: |
+          pip install pyyaml
+          python -c "
+          import yaml, glob, re
+          for f in sorted(glob.glob('.github/workflows/*.yml')):
+              yaml.safe_load(open(f, encoding='utf-8')); print(f, 'OK')
+          for f in sorted(glob.glob('docker/docker-compose*.yml')):
+              d = yaml.safe_load(open(f, encoding='utf-8'))
+              assert 'stackroom' in d['services'], f
+              print(f, 'OK')
+          v = lambda p, r: re.search(r, open(p, encoding='utf-8').read(), re.M).group(1)
+          d = v('docker/app/web.py', r'^VERSION = \"([^\"]+)\"')
+          w = v('windows/app/web.py', r'^VERSION = \"([^\"]+)\"')
+          b = v('README.md', r'badge/version-([0-9.]+)-')
+          assert d == w == b, f'versions differ: docker {d}, windows {w}, README badge {b}'
+          print('version', d, 'matches in both editions and the README badge')
+          "
+          python tools/changelog_section.py "$(grep -m1 -E '^VERSION *= *"' docker/app/web.py | sed -E 's/.*"([^"]+)".*/\1/')" > /dev/null
+          echo "CHANGELOG has a section for the current version"
+
+  # The larger tests work on throwaway libraries, with stand-ins for the web services
+  full-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        python-version: ["3.9", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install audio and .cbr tools
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libarchive-tools unar fonts-dejavu-core
-      - run: pip install -r requirements.txt
-      - name: Full test suite
+      - run: pip install -r docker/requirements.txt
+      - name: Import, lookups, corrections, duplicates, sync
         run: python tests/test_stackroom.py
-      - name: People, rights, reading apps and requests
-        run: python tests/test_people.py && python tests/test_requests.py
+      - name: People and rights
+        run: python tests/test_people.py
+      - name: Requests to download programs
+        run: python tests/test_requests.py
       - name: Start it and import a library
         run: python tests/start_check.py
 
   real-files:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install Calibre and FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends calibre ffmpeg libarchive-tools unar fonts-dejavu-core
-      - run: pip install -r requirements.txt
+      - run: pip install -r docker/requirements.txt
       - name: Save into real files, read them back with other programs, undo
         run: python tests/test_files.py
         env:
@@ -52,13 +104,14 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
-      - run: pip install -r requirements.txt
-      - name: Start it and import a library
+          python-version: "3.12"
+      - run: pip install -r windows/requirements.txt
+      - name: Start the Windows edition and import a library
         run: python tests/start_check.py
         env:
           PYTHONUTF8: "1"

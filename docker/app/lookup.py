@@ -24,7 +24,7 @@ from library_db import author_key
 from names import clean_title, normalize_author
 from store import fmt_index, split_authors, language
 
-APP = "Stackroom/1.3"
+APP = "Stackroom"                                # web.py adds the version
 GAP = {"openlibrary.org": 1.05, "www.googleapis.com": 0.25, "api.audible.com": 0.5, "api.audnex.us": 0.35,
        "api.hardcover.app": 1.05, "comicvine.gamespot.com": 1.1,
        "itunes.apple.com": 3.1, "librivox.org": 1.0, "api.audiobookcovers.com": 1.0}

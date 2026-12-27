@@ -1,0 +1,47 @@
+<svg viewBox="0 0 960 412" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="How Stackroom works: read your folders, look books up, review the corrections, then keep, save or send them">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#6d7b74"/></marker></defs>
+<rect width="960" height="412" rx="10" fill="#eceff0"/>
+<rect x="30" y="32" width="195" height="178" fill="#fff" stroke="#cfd6d2"/><rect x="30" y="32" width="195" height="38" fill="#17382d"/>
+<text x="44" y="57" font-size="18" fill="#f1eddd" font-weight="700" text-anchor="start" font-family="Georgia, 'Times New Roman', serif">1. Read</text>
+<text x="44" y="95" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">Calibre's metadata.db,</text>
+<text x="44" y="114" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">folders of ebooks,</text>
+<text x="44" y="133" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">audiobooks, comics</text>
+<text x="44" y="152" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">and magazines</text>
+<line x1="44" y1="174" x2="211" y2="174" stroke="#cfd6d2"/><text x="44" y="195" font-size="12.5" fill="#17382d" font-weight="700" text-anchor="start">library files: read only</text>
+<line x1="229" y1="121" x2="261" y2="121" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/>
+<rect x="265" y="32" width="195" height="178" fill="#fff" stroke="#cfd6d2"/><rect x="265" y="32" width="195" height="38" fill="#17382d"/>
+<text x="279" y="57" font-size="18" fill="#f1eddd" font-weight="700" text-anchor="start" font-family="Georgia, 'Times New Roman', serif">2. Look up</text>
+<text x="279" y="95" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">Several book services are</text>
+<text x="279" y="114" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">asked. Only a verified</text>
+<text x="279" y="133" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">match counts, and it fills</text>
+<text x="279" y="152" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">the empty details</text>
+<line x1="279" y1="174" x2="446" y2="174" stroke="#cfd6d2"/><text x="279" y="195" font-size="12.5" fill="#17382d" font-weight="700" text-anchor="start">only when you ask *</text>
+<line x1="464" y1="121" x2="496" y2="121" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/>
+<rect x="500" y="32" width="195" height="178" fill="#fff" stroke="#cfd6d2"/><rect x="500" y="32" width="195" height="38" fill="#17382d"/>
+<text x="514" y="57" font-size="18" fill="#f1eddd" font-weight="700" text-anchor="start" font-family="Georgia, 'Times New Roman', serif">3. Review</text>
+<text x="514" y="95" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">Changes to a title, author</text>
+<text x="514" y="114" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">or series wait for you,</text>
+<text x="514" y="133" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">old and new side by side.</text>
+<text x="514" y="152" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">So do duplicates</text>
+<line x1="514" y1="174" x2="681" y2="174" stroke="#cfd6d2"/><text x="514" y="195" font-size="12.5" fill="#17382d" font-weight="700" text-anchor="start">every batch has an undo</text>
+<line x1="699" y1="121" x2="731" y2="121" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/>
+<rect x="735" y="32" width="195" height="178" fill="#fff" stroke="#cfd6d2"/><rect x="735" y="32" width="195" height="38" fill="#17382d"/>
+<text x="749" y="57" font-size="18" fill="#f1eddd" font-weight="700" text-anchor="start" font-family="Georgia, 'Times New Roman', serif">4. Keep</text>
+<text x="749" y="95" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">Accepted details are</text>
+<text x="749" y="114" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">stored in Stackroom's</text>
+<text x="749" y="133" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">own database, with</text>
+<text x="749" y="152" font-size="13.5" fill="#55635c" font-weight="400" text-anchor="start">a full history</text>
+<line x1="749" y1="174" x2="916" y2="174" stroke="#cfd6d2"/><text x="749" y="195" font-size="12.5" fill="#17382d" font-weight="700" text-anchor="start">stackroom.db</text>
+<path d="M832 214V236H200V256" fill="none" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/><path d="M480 236V256" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/><path d="M760 236V256" stroke="#6d7b74" stroke-width="2" marker-end="url(#a)"/>
+<rect x="495" y="224" width="250" height="24" fill="#eceff0"/><text x="620" y="241" font-size="13.5" fill="#16211c" font-weight="700" text-anchor="middle">then, only where you turn it on</text>
+<rect x="60" y="262" width="280" height="86" fill="#f1eddd" stroke="#c39a3b" stroke-width="2"/><text x="74" y="289" font-size="14.5" fill="#16211c" font-weight="700" text-anchor="start">Send to Calibre and Audiobookshelf</text>
+<text x="74" y="314" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">Through their own servers.</text>
+<text x="74" y="334" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">They update their libraries themselves</text>
+<rect x="340" y="262" width="280" height="86" fill="#f1eddd" stroke="#c39a3b" stroke-width="2"/><text x="354" y="289" font-size="14.5" fill="#16211c" font-weight="700" text-anchor="start">Save into the book files</text>
+<text x="354" y="314" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">A changed copy is checked first, then</text>
+<text x="354" y="334" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">takes the old file's place. Undo in History</text>
+<rect x="620" y="262" width="280" height="86" fill="#f1eddd" stroke="#c39a3b" stroke-width="2"/><text x="634" y="289" font-size="14.5" fill="#16211c" font-weight="700" text-anchor="start">Rename to Author / Series / Title</text>
+<text x="634" y="314" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">Preview first, undo afterwards.</text>
+<text x="634" y="334" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">For libraries Stackroom runs</text>
+<text x="60" y="384" font-size="13" fill="#55635c" font-weight="400" text-anchor="start">* New books you upload or put in the drop folder are looked up by themselves. You can switch that off.</text>
+</svg>

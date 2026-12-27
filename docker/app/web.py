@@ -35,6 +35,7 @@ from jobs import Runner  # noqa: E402
 from store import EDITABLE, Store, split_authors  # noqa: E402
 
 VERSION = "1.3.0"
+L.APP = f"Stackroom/{VERSION}"                    # how lookups introduce themselves to the book services
 IN_DOCKER = os.path.exists("/.dockerenv") or os.environ.get("STACKROOM_DOCKER") == "1"
 
 

@@ -25,7 +25,7 @@ replacement for mutagen. This is information, not legal advice.
 
 ## Included or adapted
 
-- Word lists and heuristics in `app/engine/enrich.py` and `app/engine/core.py` were
+- Word lists and heuristics in `app/engine/enrich.py` and `app/engine/core.py` (in both editions) were
   adapted from [deucebucket/library-manager](https://github.com/deucebucket/library-manager), MIT-licensed:
   [licence text](docs/licenses/library-manager-LICENSE.txt).
 - `tests/compressed.rar` is a sample file from the rarfile project (ISC).

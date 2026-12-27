@@ -1,10 +1,17 @@
 ---
-name: Something else went wrong
-about: An error, a crash or something that doesn't work
+name: Bug report
+about: Something crashed, hung, or changed the wrong thing
 labels: bug
 ---
-**What you did, and what happened**
 
-**Stackroom version** (bottom of Settings) **and how you run it** (Windows or Docker)
+**What happened**
 
-**Any message shown.** Please remove tokens and passwords first.
+**What you expected**
+
+**Steps to reproduce**
+
+**Edition and version** (Windows or Docker; the version is at the bottom of Settings)
+
+**Kind of library, and who runs it** (Calibre / books and audiobooks / comics; Stackroom alongside, or Stackroom in charge)
+
+**Any message shown, or the log** (`docker logs stackroom`). Please remove keys, passwords and addresses first, and don't attach `stackroom.db`: it holds your saved keys.

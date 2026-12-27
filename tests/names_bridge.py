@@ -1,5 +1,5 @@
 import os, sys
-R = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app")
+R = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docker", "app")
 sys.path[:0] = [R, os.path.join(R, "engine")]
 
 

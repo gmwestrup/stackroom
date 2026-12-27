@@ -20,15 +20,3 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
----
-
-This license covers the source code of Library Organizer itself. It does
-NOT relicense its dependencies, which are installed separately (via pip)
-rather than bundled, and remain under their own licenses. See
-NOTICE.md for details — in particular, mutagen is GPL-2.0, which has
-implications if you intend to redistribute a bundled build rather than
-requiring users to `pip install` it themselves. If you plan to sell or
-otherwise commercially redistribute a modified or bundled version of
-this project, consult a lawyer about your specific distribution model
-before doing so.

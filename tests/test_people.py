@@ -1,6 +1,6 @@
 """People and their rights, KOReader, mail, lookups. With real servers too when STACKROOM_LIVE names their folder."""
 import os, shutil, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "app"), os.path.join(HERE, "..", "app", "engine"), HERE]
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "docker", "app"), os.path.join(HERE, "..", "docker", "app", "engine"), HERE]
 for tool in ("ffmpeg",):
     if not shutil.which(tool): print("Skipped: this test needs", tool); sys.exit(0)
 import sys,os,tempfile,json,zipfile,subprocess,shutil,time,hashlib,io,threading,base64
@@ -34,11 +34,11 @@ print([(b["title"],b["author"],b["kind"]) for b in g.j("/api/books?per=200")["bo
 g.post(f"/api/book/{dr}/progress",{"pos":{"c":0,"f":.2},"pct":.2}); g.post("/api/fav",{"ids":[dr],"on":True}); g.post("/api/shelves",{"name":"Mine","ids":[dr]})
 # --- people
 ok(g.j("/api/users")["users"]==[],"open to begin with")
-ok("6 characters" in g.post("/api/users",{"name":"George","password":"abc"},400)["error"],"short pw")
-g.post("/api/users",{"name":"George","password":"geheim1","rights":[]}); ok(g.j("/api/me")["name"]=="George" and "admin" in g.j("/api/me")["rights"],"first is admin and stays signed in")
+ok("6 characters" in g.post("/api/users",{"name":"Robin","password":"abc"},400)["error"],"short pw")
+g.post("/api/users",{"name":"Robin","password":"geheim1","rights":[]}); ok(g.j("/api/me")["name"]=="Robin" and "admin" in g.j("/api/me")["rights"],"first is admin and stays signed in")
 d=g.j(f"/api/book/{dr}"); ok(d["pct"]==.2 and d["fav"] and len(g.j("/api/shelves"))==1,"what was here moves along")
 x=U(); ok(x.get("/api/books").status_code==401 and x.get(f"/cover/{dr}").status_code==401 and x.get("/").status_code==200,"locked now")
-ok(x.post("/api/login",{"name":"George","password":"nope12"},403)["error"].startswith("That name"),"")
+ok(x.post("/api/login",{"name":"Robin","password":"nope12"},403)["error"].startswith("That name"),"")
 allr=["download","upload","edit","remove","request"]
 P={}
 for nm,r,l in (("Reader",[],None),("Loader",["download"],None),("Upper",["upload"],None),("Editor",["edit"],None),("Remover",["remove"],None),("Asker",["request"],None),("Kid",["download"],[lc])):
@@ -90,10 +90,10 @@ P["Reader"].post("/api/me",{"old":"bad","new":"newpass1"},400); P["Reader"].post
 us={u["name"]:u for u in g.j("/api/users")["users"]}
 g.post(f"/api/users/{us['Loader']['id']}",{"name":"Loader","rights":["download"],"off":True}); ok(P["Loader"].get("/api/books").status_code==401 and z.get("/opds",headers=au("Loader","pass-Loader")).status_code==401,"switched off at once")
 g.post(f"/api/users/{us['Upper']['id']}",{"name":"Upper","rights":["upload"],"password":"another1"}); ok(P["Upper"].get("/api/books").status_code==401,"new password signs out")
-ok("only admin" in g.post(f"/api/users/{us['George']['id']}",{"name":"George","rights":["edit"]},400)["error"] and "only admin" in g.post(f"/api/users/{us['George']['id']}",{"delete":True},400)["error"],"last admin")
+ok("only admin" in g.post(f"/api/users/{us['Robin']['id']}",{"name":"Robin","rights":["edit"]},400)["error"] and "only admin" in g.post(f"/api/users/{us['Robin']['id']}",{"delete":True},400)["error"],"last admin")
 P["Kid"].post("/api/logout"); ok(P["Kid"].get("/api/me").status_code==401,"signed out")
 os.environ["STACKROOM_PASSWORD"]="rescue99"; q=U(); q.post("/api/login",{"name":"admin","password":"rescue99"}); ok("admin" in q.j("/api/me")["rights"],"rescue"); del os.environ["STACKROOM_PASSWORD"]; ok(q.get("/api/me").status_code==401,"rescue ends with it")
-bad=U(); [bad.c.post("/api/login",json={"name":"George","password":"x"},headers=HD) for _ in range(9)]; ok(bad.c.post("/api/login",json={"name":"George","password":"geheim1"},headers=HD).status_code==429,"slows guessing"); web._fails.clear()
+bad=U(); [bad.c.post("/api/login",json={"name":"Robin","password":"x"},headers=HD) for _ in range(9)]; ok(bad.c.post("/api/login",json={"name":"Robin","password":"geheim1"},headers=HD).status_code==429,"slows guessing"); web._fails.clear()
 ok(not [r for r in db.all("SELECT * FROM users") if "geheim1" in str(tuple(r)) or hashlib.md5(b"geheim1").hexdigest() in str(tuple(r))],"passwords scrambled")
 # --- lookups
 ti,mm=B["Treasure Island"]["id"],B["Middlemarch"]["id"]

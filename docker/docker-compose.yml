@@ -1,9 +1,10 @@
-# Builds Stackroom from this folder:  docker compose up -d --build
+# Builds Stackroom from this folder. In the docker folder, run:  docker compose up -d --build
 # Then open http://YOUR-SERVER:8790
 #
 # Change the paths on the left of each ":" first. ":ro" means read-only: the
 # container cannot change those files at all. Take it off a line when you want
 # Stackroom to run that library, save details into its files or add books to it.
+name: stackroom
 services:
   stackroom:
     build:

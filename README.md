@@ -1,8 +1,15 @@
 # Stackroom
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+![Version](https://img.shields.io/badge/version-1.3.0-17382d)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![Windows and Docker](https://img.shields.io/badge/runs%20on-Windows%20%7C%20Docker-17382d)
+![Status: beta](https://img.shields.io/badge/status-beta-orange)
+[![CI](https://github.com/gmwestrup/stackroom/actions/workflows/ci.yml/badge.svg)](https://github.com/gmwestrup/stackroom/actions/workflows/ci.yml)
+
 One place for ebooks, audiobooks, comics and magazines, for you alone or for the whole household. Use it next to Calibre and Audiobookshelf, or let it take over from them. Runs on Windows or in Docker, in your web browser.
 
-![The library view](docs/images/library.png)
+![How it works: read, look up, review, keep; then send, save or rename only where you turn that on](assets/workflow.svg)
 
 - **Reads what you have:** a Calibre library, or folders of ebooks, audiobooks, comics and magazines, however messily named
 - **Gets the details right:** looks books up on Audible, Open Library, Hardcover, Google Books, Apple Books and LibriVox, and only trusts a match that is verified
@@ -14,31 +21,45 @@ One place for ebooks, audiobooks, comics and magazines, for you alone or for the
 - **For more than one person:** own sign-ins, own place in every book, and separate rights to download, upload, edit, remove and request
 - **Yours to look at:** pick a colour theme or your own two colours, light or dark
 
-**It never changes your files unless you turn that on for a library.** Corrections live in Stackroom's own database until you save them into the files.
+**It never changes your files unless you turn that on for a library.** Corrections live in Stackroom's own database until you save them into the files. See [Safety](#safety).
 
-![A verified web lookup, with each change shown before you accept it](docs/images/lookup.png)
+![Example: the Fix-ups page, with the old and new value of every suggested correction](assets/fix-ups-example.svg)
 
-## Start it on Windows
-1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
-2. Download this repository (**Code > Download ZIP**) and unzip it.
+![The library view](docs/images/library.png)
+
+## Two editions, one app
+| | Windows | Docker / NAS |
+|---|---|---|
+| Folder here | [`windows/`](windows) | [`docker/`](docker) |
+| Runs on | Your PC | Your NAS or server, next to the files |
+| Opens at | `http://127.0.0.1:8790`, this PC only | `http://YOUR-SERVER:8790`, your whole network |
+| Your data | `C:\Users\YOU\Stackroom` | The `/config` folder |
+| Best for | Libraries on the PC or an attached drive | Large libraries on a NAS |
+
+Both editions contain the same `app/` folder, file for file. The tests check that.
+
+## Install on Windows
+1. Install Python 3.9 or newer from [python.org](https://www.python.org/downloads/). Tick "Add Python to PATH".
+2. From [Releases](https://github.com/gmwestrup/stackroom/releases), download `stackroom-windows-v….zip` and unzip it. (Or **Code > Download ZIP**, and open its `windows` folder.)
 3. Double-click `Install (run once).bat`.
-4. Double-click `Stackroom.pyw`. Your browser opens.
+4. Double-click `Stackroom.pyw`. Your browser opens. Close the small window to stop Stackroom.
 
 Network drives work, but scanning folders over the network is slow. For a library on a NAS, Docker on the NAS is better.
 
-## Start it in Docker
+## Install in Docker
 ```bash
 git clone https://github.com/gmwestrup/stackroom.git
-cd stackroom
+cd stackroom/docker
 # change the book paths in docker-compose.yml first
 docker compose up -d --build
 ```
 Then open `http://YOUR-SERVER:8790`.
 
-- **Portainer:** paste `docker-compose.portainer.yml` into a new stack. It uses the ready-made image `ghcr.io/gmwestrup/stackroom`.
-- **NAS where the page doesn't open** (some Asustor setups): use `docker compose -f docker-compose.host.yml up -d --build`.
+- **Portainer:** paste [`docker/docker-compose.portainer.yml`](docker/docker-compose.portainer.yml) into a new stack and change the lines marked CHANGE ME. It uses the ready-made image `ghcr.io/gmwestrup/stackroom:latest`.
+- **NAS where the page doesn't open:** use `docker compose -f docker-compose.host.yml up -d --build`.
+- **One fixed version:** put its number in place of `latest`, as in `:X.Y.Z`. Every number on the Releases page has an image. The ones ending in `full` include Calibre's converter.
 
-## First hour
+## Usage: the first hour
 1. **Libraries > Add a library.** Choose the folder that holds Calibre's `metadata.db`. All your Calibre details come across. Calibre can stay open.
 2. **Settings.** Add a free Hardcover token (best for series and reading order) and, if you like, a free Google Books key.
 3. **Web lookup > Test the services.** Each one should find *The Way of Kings*.
@@ -135,7 +156,18 @@ Bringing decisions from Library Organizer: before the first start, copy its `dec
 - A lookup never changes anything you typed yourself.
 - **History** undoes any batch.
 
+![A verified web lookup, with each change shown before you accept it](docs/images/lookup.png)
+
 Lookups are paced to respect the services' limits. Open Library asks people not to use it to download its whole catalogue, so work in batches and start with the doubtful books.
+
+## Safety
+- **Read-only until you say otherwise.** A library you add is only read. Saving into files, renaming, adding and removing are possible only after you turn on file changes for that library. In Docker, `:ro` on a folder makes sure of it.
+- **Back up before you turn that on:** Stackroom's data folder, and Calibre's `metadata.db`. Try a few books first, then the rest.
+- **One program in charge.** Don't let Stackroom and Calibre, or another program, change the same library's files at the same time.
+- **Removed books** go to a `.stackroom-trash` folder inside the library, and are deleted for good only when an admin empties the trash. In a library without file changes they are only hidden.
+- **There is no sign-in until you make one.** Add yourself under **People**, or set `STACKROOM_PASSWORD`. Never open Stackroom's port to the internet.
+
+[SECURITY.md](SECURITY.md) lists exactly what it can change and which services it contacts.
 
 ## Good to know
 - Data folder: `C:\Users\YOU\Stackroom` on Windows, `config` in Docker. It also holds your saved tokens and Calibre password, so keep it private. A safety copy of the database is kept for each of the last three days you scanned.
@@ -145,18 +177,17 @@ Lookups are paced to respect the services' limits. Open Library asks people not 
 - Reading apps: add `http://ADDRESS:8790/opds` in KOReader, Moon+ Reader, Panels and similar. KOReader's progress sync goes to `http://ADDRESS:8790/koreader`.
 - Keep it on your home network, or behind a reverse proxy with HTTPS. Add yourself under **People** before others can reach it.
 
-## Tests
-`python tests/test_stackroom.py` checks everything on a throwaway library. `test_files.py` and `test_manage.py` write into real files and take over a real Calibre library, `test_people.py` tries every right, and `test_requests.py` the download programs. `python tests/start_check.py` starts the app for real and imports a small library. `python tests/speed_test.py 100000` times a large one.
-
 ## Opening .cbr comics
 Docker has what it needs. Windows 10 and 11 use their built-in `tar`; if a comic is reported as not opening, install [WinRAR's free unrar](https://www.rarlab.com/rar_add.htm) and put `unrar.exe` on your PATH. 7-Zip comics (`.cb7`), split archives and password-locked files are listed as problems and left alone.
 
 ## Updating
-- **Windows:** replace the app folder with the new one.
-- **Docker, from source:** `git pull`, then `docker compose up -d --build`.
+- **Windows:** replace the app folder with the new one, then run `Install (run once).bat` again.
+- **Docker, from source:** `git pull`, then in the `docker` folder `docker compose up -d --build`.
 - **Portainer:** Editor > **Re-pull image** > **Update the stack**.
 
-Your library data is stored separately and carries over, along with your own edits. Stackroom rereads your libraries by itself after an update that needs it. See the [changelog](CHANGELOG.md).
+Your library data is stored separately and carries over, along with your own edits. Stackroom rereads your libraries by itself after an update that needs it.
+
+**Coming from the old layout** (everything in the main folder): on Windows, start `windows\Stackroom.pyw` from now on. In Docker from source, stop the old container, move your `config` folder into `docker/` and start it from there. Portainer stacks need no change.
 
 ## Built from
 | Tool | Its part in Stackroom |
@@ -166,6 +197,12 @@ Your library data is stored separately and carries over, along with your own edi
 | [ABS Duplicate Finder](https://github.com/gmwestrup/abs-duplicate-finder), Shelf Auditor | Matching rules, and the link to Audiobookshelf |
 | Comic & Magazine Organizer | Comic and magazine names, damage checks, CBR to CBZ |
 | Longbox | Comic reader, Up next, missing issues, reading-app catalogue |
+
+## Contributing and security
+See [CONTRIBUTING.md](CONTRIBUTING.md): the most useful thing you can send is a real, anonymized file name that Stackroom reads wrongly. [SECURITY.md](SECURITY.md) covers what the app writes and how to report a vulnerability.
+
+## Changelog and releases
+[CHANGELOG.md](CHANGELOG.md) has the history of changes, and [RELEASING.md](RELEASING.md) how a release is made.
 
 ## Licence
 [MIT](LICENSE). The packages it uses have their own licences: see [NOTICE](NOTICE.md).

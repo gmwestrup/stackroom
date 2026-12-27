@@ -1,6 +1,6 @@
 """ReadMeABook and Mylar3, answered in the shapes of their published code."""
 import os, shutil, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "app"), os.path.join(HERE, "..", "app", "engine"), HERE]
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "docker", "app"), os.path.join(HERE, "..", "docker", "app", "engine"), HERE]
 import sys,os,tempfile,json,threading
 os.environ["DATA_DIR"]=tempfile.mkdtemp()
 import web,arr as A
@@ -16,7 +16,7 @@ class H(BaseHTTPRequestHandler):
             if q["cmd"]=="addComic": return s.out(200,{"success":True,"data":"Successfully queued up addding id: 77"})
             if q["cmd"]=="getComic": return s.out(200,{"success":True,"data":{"comic":[{"id":"77","name":"Zed","status":"Active"}],"issues":[{"status":"Downloaded"},{"status":"Snatched"}],"annuals":[]}})
         if s.headers.get("Authorization")!="Bearer rmab_k": return s.out(401,{"error":"Unauthorized","message":"no"})
-        if u.path=="/api/auth/me": return s.out(200,{"user":{"username":"george","role":"admin"}})
+        if u.path=="/api/auth/me": return s.out(200,{"user":{"username":"robin","role":"admin"}})
         if u.path=="/api/requests": return s.out(200,{"success":True,"requests":[{"id":"r-1",**st,"errorMessage":None,"audiobook":{}}],"nextCursor":None})
     def do_POST(s):
         b=json.loads(s.rfile.read(int(s.headers["Content-Length"]))); log.append(("POST",s.path,b))

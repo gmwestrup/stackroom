@@ -1,20 +1,34 @@
-# Your library database, covers and saved tokens: never commit these
+# Your library data, covers, reports and saved keys: never commit these
 config/
 /data/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.log
 .stackroom-trash/
 .env
+docker/docker-compose.override.yml
+docker/docker-compose.local.yml
 
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
+build/
+dist/
+
+# Files a local release rehearsal leaves behind
+/work/
+/notes.md
+/stackroom-*.zip
 
 # OS / editors
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
+*.swp

@@ -1,6 +1,6 @@
 """Taking over a real Calibre library, renaming, adding, replacing, the drop folder, and going back."""
 import os, shutil, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "app"), os.path.join(HERE, "..", "app", "engine"), HERE]
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "..", "docker", "app"), os.path.join(HERE, "..", "docker", "app", "engine"), HERE]
 for tool in ("ffmpeg", "calibredb", "ebook-convert"):
     if not shutil.which(tool): print("Skipped: this test needs", tool); sys.exit(0)
 import sys,os,tempfile,json,zipfile,subprocess,shutil,time,hashlib,io

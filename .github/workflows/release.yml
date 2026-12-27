@@ -1,0 +1,118 @@
+name: Release
+
+# Automatic releases (same model as Shelfwright).
+#   Add notes under "## [Unreleased]" in CHANGELOG.md, bump the version
+#   (python tools/bump_version.py X.Y.Z), commit, push to main  ->  this workflow:
+#     1. checks docker/app/web.py, windows/app/web.py and the README badge agree on the version,
+#     2. runs the smoke test,
+#     3. builds stackroom-vX.Y.Z.zip, stackroom-docker-vX.Y.Z.zip and stackroom-windows-vX.Y.Z.zip,
+#     4. creates the GitHub Release + tag vX.Y.Z with those attached and the
+#        matching CHANGELOG section as the release notes,
+#     5. starts the Docker image publish for that tag (ghcr.io/<owner>/stackroom:X.Y.Z).
+#   If release or tag vX.Y.Z already exists, nothing happens - so ordinary pushes are safe.
+#   Run it by hand any time from the Actions tab (Release -> Run workflow).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docker/app/web.py"
+      - "windows/app/web.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write     # create the tag + release
+  actions: write      # start the Docker image publish for the new tag
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Read and check the version
+        id: v
+        run: |
+          read_ver() { grep -m1 -E '^VERSION *= *"' "$1" | sed -E 's/.*"([^"]+)".*/\1/'; }
+          D=$(read_ver docker/app/web.py); W=$(read_ver windows/app/web.py)
+          B=$(grep -m1 -oE 'badge/version-[0-9.]+-' README.md | sed -E 's/.*version-([0-9.]+)-/\1/')
+          if [ "$D" != "$W" ] || [ "$D" != "$B" ]; then
+            echo "::error::Version mismatch: docker/app/web.py=$D windows/app/web.py=$W README badge=$B - run python tools/bump_version.py X.Y.Z"; exit 1
+          fi
+          if ! [[ "$D" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION '$D' is not X.Y.Z"; exit 1
+          fi
+          echo "version=$D" >> "$GITHUB_OUTPUT"
+          if gh release view "v$D" >/dev/null 2>&1 || git rev-parse -q --verify "refs/tags/v$D" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release v$D already exists - nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Will create release v$D"
+          fi
+
+      - uses: actions/setup-python@v6
+        if: steps.v.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test before releasing
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          pip install -r docker/requirements.txt
+          python tests/test_smoke.py
+
+      - name: Release notes from CHANGELOG
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          python tools/changelog_section.py "$V" > notes.md
+          {
+            echo ""
+            echo "---"
+            echo "**Downloads:** \`stackroom-windows-v$V.zip\` (Windows PC), \`stackroom-docker-v$V.zip\` (Docker / NAS), \`stackroom-v$V.zip\` (the whole project). Each opens into a \`stackroom\` folder."
+            echo ""
+            echo "**Docker image:** \`ghcr.io/${{ github.repository_owner }}/stackroom:$V\`, or \`:$V-full\` with Calibre's converter."
+          } >> notes.md
+
+      - name: Build the download zips
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          mkdir -p dist
+          # Every zip opens into a plain "stackroom" folder (no version in the folder name;
+          # the version lives in the zip's file name). git archive leaves .git out.
+          git archive --format=zip --prefix="stackroom/" -o "dist/stackroom-v$V.zip" HEAD
+          for E in docker windows; do
+            # --worktree-attributes keeps the Windows line endings of the .bat file
+            git archive --format=zip --worktree-attributes --prefix="stackroom/" \
+              --add-file=CHANGELOG.md --add-file=LICENSE --add-file=NOTICE.md --add-file=SECURITY.md \
+              --prefix="stackroom/docs/licenses/" --add-file=docs/licenses/library-manager-LICENSE.txt \
+              --prefix="stackroom/" -o "dist/stackroom-$E-v$V.zip" "HEAD:$E"
+          done
+          ls -l dist
+
+      - name: Create the release
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          gh release create "v$V" dist/*.zip \
+            --title "Stackroom v$V" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
+
+      - name: Publish the versioned Docker image
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          # Tags created with the built-in token do not trigger other workflows,
+          # so start the image build for the new tag explicitly.
+          gh workflow run docker-publish.yml --ref "v${{ steps.v.outputs.version }}"

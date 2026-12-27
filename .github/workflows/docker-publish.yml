@@ -1,8 +1,19 @@
-name: Build Docker image
+name: Publish Docker image
+
+# Builds docker/Dockerfile and publishes it to GitHub Container Registry:
+#   ghcr.io/<owner>/stackroom:latest          (every push to main that changes docker/)
+#   ghcr.io/<owner>/stackroom:1.3.0 and :1.3  (every v* tag - started by the Release workflow)
+#   :full, :1.3.0-full and :1.3-full          (the same with Calibre's converter, amd64 only)
+# Nothing is published unless the image builds, starts and answers.
+# After the first run, open the package on GitHub and set its visibility to
+# Public so a NAS can pull it without logging in (see RELEASING.md).
 
 on:
   push:
     branches: [main]
+    paths:
+      - "docker/**"
+      - ".github/workflows/docker-publish.yml"
     tags: ["v*"]
   workflow_dispatch:
 
@@ -10,44 +21,60 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+
       - uses: docker/setup-qemu-action@v3
+
       - uses: docker/setup-buildx-action@v3
 
-      # Nothing is published unless the image builds, starts and answers
       - name: Build a test image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./docker
           load: true
           tags: stackroom:test
-          cache-to: type=gha,mode=max
           cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Start it
         run: |
           docker run -d --name sr -p 8790:8790 stackroom:test
           python3 tests/start_check.py http://localhost:8790 || (docker logs sr; exit 1)
           docker exec sr sh -c "bsdtar --version && unar --version && ffprobe -version | head -1"
+          docker rm -f sr
 
-      - uses: docker/login-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
+
+      - name: Image name and tags
+        id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository_owner }}/stackroom
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
-      - uses: docker/build-push-action@v6
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./docker
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -58,29 +85,35 @@ jobs:
       - name: Build the full image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./docker
           load: true
           build-args: CONVERT=1
           tags: stackroom:full
           cache-from: type=gha
+
       - name: Start it and convert a book
         run: |
-          docker rm -f sr
           docker run -d --name sf -p 8790:8790 stackroom:full
           python3 tests/start_check.py http://localhost:8790 || (docker logs sf; exit 1)
           docker exec sf sh -c "printf 'Chapter 1\n\nHello there.\n' > /tmp/a.txt && ebook-convert /tmp/a.txt /tmp/a.epub && ebook-meta /tmp/a.epub --title Test && ebook-convert /tmp/a.epub /tmp/a.azw3 && ls -l /tmp/a.*"
-      - id: full
+          docker rm -f sf
+
+      - name: Full image name and tags
+        id: full
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository_owner }}/stackroom
           flavor: |
             latest=false
           tags: |
             type=raw,value=full,enable={{is_default_branch}}
             type=semver,pattern={{version}}-full
-      - uses: docker/build-push-action@v6
+            type=semver,pattern={{major}}.{{minor}}-full
+
+      - name: Push the full image (amd64)
+        uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./docker
           platforms: linux/amd64
           push: true
           build-args: CONVERT=1
